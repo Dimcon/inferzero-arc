@@ -15,6 +15,26 @@
     const uint64_t chunk = (uint64_t)std::max(opt.chunk > 0 ? opt.chunk : 8192, opt.min_chunk);
     return xram::known_mapped(opt.tp_size, tp_on(), xc_ ? xc_->stage_bytes : 0, chunk, (uint64_t)hp.n_embd);
   }
+  // Spec 0003 REQ-2 (Track B): versioned XMX-native sidecar repacking (ARC_MOE_REPACK=0/1, default 0 until verified).
+  // Per-type toggles when ARC_MOE_REPACK=1: Q6_K -> Q6_0 (default 1), Q5_K -> Q5_0 (default 0), Q4_K -> Q4_0 (default 0).
+  static bool moe_repack_cfg(bool& q4, bool& q5, bool& q6) {
+    static const bool on = getenv("ARC_MOE_REPACK") && atoi(getenv("ARC_MOE_REPACK")) != 0;
+    static const bool r6 = !getenv("ARC_MOE_REPACK_Q6K") || atoi(getenv("ARC_MOE_REPACK_Q6K")) != 0;
+    static const bool r5 = getenv("ARC_MOE_REPACK_Q5K") && atoi(getenv("ARC_MOE_REPACK_Q5K")) != 0;
+    static const bool r4 = getenv("ARC_MOE_REPACK_Q4K") && atoi(getenv("ARC_MOE_REPACK_Q4K")) != 0;
+    q4 = on && r4;
+    q5 = on && r5;
+    q6 = on && r6;
+    return q4 || q5 || q6;
+  }
+  static uint32_t moe_repack_type(uint32_t t) {
+    bool q4 = false, q5 = false, q6 = false;
+    if (!moe_repack_cfg(q4, q5, q6)) return t;
+    if (q6 && t == GGML_Q6_K) return (uint32_t)GGML_Q6_0;
+    if (q5 && t == GGML_Q5_K) return (uint32_t)GGML_Q5_0;
+    if (q4 && t == GGML_Q4_K) return (uint32_t)GGML_Q4_0;
+    return t;
+  }
   void open_experts() {
     xc_ = std::make_unique<XCache>();
     std::vector<std::string> pre(hp.n_layer + 1);
@@ -40,6 +60,19 @@
     xc_->st.float_to_q8 = hp.inkling;
     // (Qwen4 with --mtp-model: its own block's layer left out above, so an expert file of its own, ExpertStore::fp_extra)
     if (mtp_own_) xc_->st.fp_extra = "the MTP head of " + std::filesystem::path(mtp_file_->path).filename().string();
+    // (Spec 0003 REQ-2 Track B: versioned XMX sidecar repack; isolated via fp_extra so default .experts & GGUF stay untouched)
+    bool rq4 = false, rq5 = false, rq6 = false;
+    if (hp.moe_std && !f_.has("inferzero.package") && moe_repack_cfg(rq4, rq5, rq6)) {
+      xc_->st.repack_q4k = rq4;
+      xc_->st.repack_q5k = rq5;
+      xc_->st.repack_q6k = rq6;
+      const std::string tag = std::string("w4a8_xmx_v1_") + (rq4 ? "4" : "") + (rq5 ? "5" : "") + (rq6 ? "6" : "");
+      if (!xc_->st.fp_extra.empty()) xc_->st.fp_extra += "|";
+      xc_->st.fp_extra += tag;
+      if (!tp_on() || opt.tp_rank == 0)
+        zlog::eprintf("inferzero: ARC_MOE_REPACK=1: versioned XMX sidecar (%s%s%s, fp_extra=%s)\n",
+                      rq4 ? "Q4_K->Q4_0 " : "", rq5 ? "Q5_K->Q5_0 " : "", rq6 ? "Q6_K->Q6_0" : "", tag.c_str());
+    }
     xc_->st.open_or_build(f_, path_, pre, hp.n_expert);
     // (staging records per half: ARC_XSTAGE, default 64 = 8 verification tokens x 8 experts)
     // (a layer split's stage: the cache for its own layers' experts, and the MTP block's on the last stage)
@@ -1166,9 +1199,12 @@
         if (!is_w8_type(t.type))
           throw std::runtime_error("unsupported expert tensor " + t.name + " (" + ggml_type_name(t.type) + ")");
         if (K % 256 && !stream_) throw std::runtime_error("this model runs with expert streaming only");
+        const bool in_store = stream_ && (!xc_ ? (L.il < hp.n_layer || (!mtp_ext_ && !mtp_pin_))
+                                               : (L.il >= 0 && (size_t)L.il < xc_->st.layers.size() && xc_->st.layers[L.il].rec > 0));
+        const uint32_t ty = !in_store ? t.type : (xc_ ? xc_->st.layers[L.il].type[i] : moe_repack_type(t.type));
         if (!stream_) L.ex_q[i] = upload_padded(t.type, t.data, t.nbytes);
-        else stream_bytes_ += t.dims[1] * t.dims[2] * (padded_k((int)K) / 256) * raw_padded_sb_bytes(t.type);
-        L.ex_type[i] = t.type;
+        else stream_bytes_ += t.dims[1] * t.dims[2] * (padded_k((int)K) / 256) * raw_padded_sb_bytes(ty);
+        L.ex_type[i] = ty;
       }
       if (L.ex_type[0] != L.ex_type[1]) throw std::runtime_error("MoE: gate and up experts of different types");
       return;
@@ -1294,10 +1330,13 @@
       if (t.dims.size() != 3 || t.dims[2] != (uint64_t)NE || m.rows != (uint64_t)(i == 2 ? E : F) || K != (i == 2 ? F : E) ||
           !is_w8_type(t.type))
         throw std::runtime_error("unexpected Gemma 4 expert tensor " + t.name);
-      L.ex_type[i] = t.type;
+      const bool in_store = stream_ && (!xc_ ? (L.il < hp.n_layer || (!mtp_ext_ && !mtp_pin_))
+                                             : (L.il >= 0 && (size_t)L.il < xc_->st.layers.size() && xc_->st.layers[L.il].rec > 0));
+      const uint32_t ty = !in_store ? t.type : (xc_ ? xc_->st.layers[L.il].type[i] : moe_repack_type(t.type));
+      L.ex_type[i] = ty;
       const size_t rows = (size_t)NE * m.rows, prow = (size_t)padded_k(K) / 256 * gguf_sb_bytes(t.type);
       if (stream_) {
-        stream_bytes_ += rows * (padded_k(K) / 256) * raw_padded_sb_bytes(t.type);
+        stream_bytes_ += rows * (padded_k(K) / 256) * raw_padded_sb_bytes(ty);
         continue;
       }
       if (opt.dry) {

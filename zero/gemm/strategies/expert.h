@@ -48,8 +48,8 @@ bool q2f_t1_fits128(uint32_t t, bool down) const {
   const auto in = [t](std::initializer_list<uint32_t> l) { for (uint32_t u : l) if (u == t) return true; return false; };
   switch (gemm_kind()) {
     case gemm::Kind::Xe2LPG: case gemm::Kind::Xe3LPG: case gemm::Kind::Xe2HPG:
-      return in({GGML_Q4_0, GGML_Q8_0, GGML_Q2_K, GGML_Q3_K, GGML_Q4_K, GGML_Q5_K, GGML_Q6_K, GGML_IQ2_XXS, GGML_IQ3_XXS,
-                 GGML_IQ4_NL, GGML_IQ3_S, GGML_IQ4_XS});
+      return in({GGML_Q4_0, GGML_Q5_0, GGML_Q6_0, GGML_Q8_0, GGML_Q2_K, GGML_Q3_K, GGML_Q4_K, GGML_Q5_K, GGML_Q6_K,
+                 GGML_IQ2_XXS, GGML_IQ3_XXS, GGML_IQ4_NL, GGML_IQ3_S, GGML_IQ4_XS});
     case gemm::Kind::XeLPGPlus: case gemm::Kind::XeHPG:
       return down ? in({GGML_Q4_0, GGML_Q2_K, GGML_IQ2_XXS, GGML_IQ4_NL, GGML_IQ4_XS})
                   : in({GGML_Q4_0, GGML_Q8_0, GGML_Q6_K, GGML_IQ2_XXS, GGML_IQ3_XXS, GGML_IQ4_NL, GGML_IQ4_XS});
@@ -792,7 +792,7 @@ void moe_rg(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
     const bool tm2 = x.rg_tm != 16;
     // (Spec 0003 Track A: ocloc 26.40 bmg-g21 verified 0 spills at 128 GRF for unfolded Q4_K/Q5_K and folded Q4_K with
     //  SLM+ABSUM; folded Q5_K (5 spills at 128) and Q6_K XMX (183/354 spills at 128) take 256 GRF with 0 spills)
-    const bool use_slm_kq = kq && !cl_.sg8 && moe_rg_slm_kq_on();
+    const bool use_slm_kq = (kq || L.ex_type[i] == GGML_Q4_0) && !cl_.sg8 && moe_rg_slm_kq_on();
     const bool use_absum = kq && !cl_.sg8 && moe_msum_on() && (i == 2 ? msum_ != nullptr : absum_ != nullptr);
     const int Fp = hp.n_ff_exp_pad;
     const std::string x_extra =
@@ -801,7 +801,10 @@ void moe_rg(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
                          (fold ? " -DRG_Q2B=" + std::to_string(i == 2 ? (size_t)slots_ * (Fp / 16) : q2_ab_ / 2)
                                : std::string())
                    : std::string());
-    const bool rgx_fits128 = L.ex_type[i] != GGML_Q6_K && (!fold || (L.ex_type[i] == GGML_Q4_K && use_absum));
+    // (Spec 0003 Track A/B: ocloc 26.40 bmg-g21 verified 0 spills at 128 GRF for unfolded Q4_K/Q5_K, folded Q4_K with
+    //  SLM+ABSUM, and folded/unfolded Q4_0 / Q5_0 / Q6_0; folded Q5_K and Q6_K XMX take 256 GRF with 0 spills)
+    const bool per32_128 = L.ex_type[i] == GGML_Q6_0 || L.ex_type[i] == GGML_Q5_0 || L.ex_type[i] == GGML_Q4_0;
+    const bool rgx_fits128 = L.ex_type[i] != GGML_Q6_K && (!fold || (L.ex_type[i] == GGML_Q4_K && use_absum) || per32_128);
     const bool rgx128 = rg_grf_e == 128 || (rg_grf_e != 256 && zrt::bmg_g21() && rgx_fits128 && !tm2 && !ink_up);
     cl_kernel kx = xdefs.empty()
                      ? nullptr
