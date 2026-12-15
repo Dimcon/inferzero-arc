@@ -2502,6 +2502,9 @@ struct ClRt {
       ZE_CHECK(zeDeviceGetProperties(zrt::dev0.dev, &p0));
       int other = 0;  // (GPUs of another kind: the kernels are compiled for GPU 0's, a module of them would not load)
       std::vector<std::pair<ze_device_handle_t, ze_driver_handle_t>> same_other, others[2];  // (discrete, integrated)
+      auto same_tp_arch = [](uint32_t a, uint32_t b) {
+        return a == b || (a >= 0xE200 && a <= 0xE21F && b >= 0xE200 && b <= 0xE21F);
+      };
       for (ze_driver_handle_t dh : drvs) {
         uint32_t c = 0;
         if (zeDeviceGet(dh, &c, nullptr) != 0 || !c) continue;
@@ -2511,7 +2514,7 @@ struct ClRt {
           ze_device_properties_t p{};
           p.stype = ZE_STYPE_DEVICE_PROPERTIES;
           if (x == zrt::dev0.dev || zeDeviceGetProperties(x, &p) != 0 || p.type != 1) continue;
-          if (p.deviceId == p0.deviceId && dh == zrt::driver) {
+          if (same_tp_arch(p.deviceId, p0.deviceId) && dh == zrt::driver) {
             gpus.push_back(x);
             gpu_drv.push_back(dh);
           } else if (p.deviceId == p0.deviceId) {

@@ -426,6 +426,8 @@
       uint64_t ex = 0;
       for (auto& t : f_.tensors)
         if (t.name.find("_exps.weight") != std::string::npos) ex += t.nbytes;
+      if (tp_moe() && hp.n_expert > 0)
+        ex = (uint64_t)((double)ex * (double)(tpe_.second - tpe_.first) / (double)hp.n_expert);
       static const bool keep = getenv("ARC_W8_RESIDENT") != nullptr;  // (A/B)
       if (hp.moe_std && opt.stream_experts && !keep && zrt::D().global_mem && ex > zrt::D().global_mem) w8_resident = false;
       return;
