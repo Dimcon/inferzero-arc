@@ -155,7 +155,7 @@
   std::deque<std::vector<uint8_t>> tp_keep_;               // (the cut tensors' bytes, freed after the load: tp_loaded)
   std::unordered_map<std::string, GgufTensor> tp_cut_;     // (name -> this shard's part)
   using TpRuns = std::vector<std::pair<int64_t, int64_t>>;  // [begin, end) ranges, in order
-  cl_kernel k_tp_add_ = nullptr, k_tp_pack_ = nullptr;
+  cl_kernel k_tp_add_ = nullptr, k_tp_zero_ = nullptr, k_tp_pack_ = nullptr;
   cl_kernel k_tp_half_ = nullptr, k_tp_rs_sum_ = nullptr, k_tp_rs_add_ = nullptr;  // (the f16 reduce-scatter)
   cl_kernel k_tp_rs_add_r_ = nullptr;  // (its pipelined form, ARC_TP_PIPE)
   cl_mem tp_h_ = nullptr;  // (f16 [max_chunk][E]: this GPU's part to send, then its rows' sums)
@@ -559,18 +559,18 @@
     tp_reduce_hc(cur_T_);
   }
   void tp_reduce_hc(int rows) {
-    fill(hco_, (size_t)rows * hp.n_embd * 4);
-    tp_reduce_at(rows, TpSum{hco_, tp_part_, false});
+    tp_reduce_at(rows, TpSum{hco_, tp_part_, false, true});
   }
   bool tp_served() const;  // (zero/engine_tp.h: the server drives this split model)
   bool tp_cancelled();
   // One sum's buffers: the residual rows it adds to and the partial output it sums; bg: on the sum thread
-  // (ARC_TP_OVERLAP: its own kernels and command lists, no profiling)
+  // (ARC_TP_OVERLAP: its own kernels and command lists, no profiling); zero_dst: start from zero on GPU
   struct TpSum {
     cl_mem x = nullptr, part = nullptr;
     bool bg = false;
+    bool zero_dst = false;
   };
-  struct TpKs { cl_kernel add, half, rs_sum, rs_add, rs_add_r; };
+  struct TpKs { cl_kernel add, zero, half, rs_sum, rs_add, rs_add_r; };
   void tp_reduce(int rows) { tp_reduce_at(rows, TpSum{x_, tp_part_, false}); }  // (zero/engine_tp.h)
   void tp_reduce_at(int rows, const TpSum& a);
   void tp_reduce_rs(int rows, const TpSum& a);
@@ -631,6 +631,7 @@
     progs_.push_back(p);
     tp_prog_ = p;
     k_tp_add_ = cl_.kernel(p, "tp_add");
+    k_tp_zero_ = cl_.kernel(p, "tp_zero");
     k_tp_pack_ = cl_.kernel(p, "tp_pack");
     k_tp_half_ = cl_.kernel(p, "tp_half");
     k_tp_rs_sum_ = cl_.kernel(p, "tp_rs_sum");

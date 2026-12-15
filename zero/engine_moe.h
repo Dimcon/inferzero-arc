@@ -234,7 +234,7 @@
     const bool xall = xe2_xall();
     // (a pinned layer, the MTP head from a file of its own: every expert resident, its table row fixed, no ensure())
     bool skip_x = xc_ && xc_->pinned(L.il);
-    if (!skip_x && xall && xc_ && T <= 8 && !ex.use_gemm && !ex.use_gemm_gu && hp.moe_std && !tp_moe()) {
+    if (!skip_x && xall && xc_ && T <= 8 && !ex.use_gemm && !ex.use_gemm_gu && hp.moe_std) {
       // (a token's first MoE layer: the layer index going down, or for Inkling a new forward, since its loop runs
       //  layers 6-17 three times a token; I1.7 step 2)
       if (hp.inkling ? ink_seq_ != ink_seq_xall_ : L.il <= xall_prev_il_) {

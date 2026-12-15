@@ -2,12 +2,17 @@
 
 // x[i] += part 0 + part 1 + ... (each GPU's partial sum of an output projection, in pinned host memory), added in
 // rank order so every GPU's residual stream gets the same float sum
-__kernel void tp_add(__global float* x, __global const float* p, ulong off, int n, int np, ulong stride) {
+__kernel void tp_add(__global float* x, __global const float* p, ulong off, int n, int np, ulong stride, int zero_dst) {
   const int i = get_global_id(0);
   if (i >= n) return;
-  float s = x[i];
+  float s = zero_dst ? 0.0f : x[i];
   for (int k = 0; k < np; ++k) s += p[off + k * stride + i];
   x[i] = s;
+}
+
+__kernel void tp_zero(__global float* x, int n) {
+  const int i = get_global_id(0);
+  if (i < n) x[i] = 0.0f;
 }
 
 // Prompt chunks (zero/mgpu/engine_tp.h, tp_reduce_rs): a reduce-scatter in f16. Each GPU sends the other GPUs' rows of

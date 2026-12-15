@@ -344,7 +344,7 @@ inline bool tp_rs_rows(int rows, int n) {
 // (the sum's kernels: this engine's own, or the sum thread's (ARC_TP_OVERLAP), which sets their arguments apart)
 inline Engine::TpKs Engine::tp_ks(const TpSum& a) const {
   if (a.bg) return tpo_->ks;
-  return TpKs{k_tp_add_, k_tp_half_, k_tp_rs_sum_, k_tp_rs_add_, k_tp_rs_add_r_};
+  return TpKs{k_tp_add_, k_tp_zero_, k_tp_half_, k_tp_rs_sum_, k_tp_rs_add_, k_tp_rs_add_r_};
 }
 inline void Engine::tp_run(const TpSum& a, const char* name, cl_kernel k, size_t g, size_t l) {
   if (!a.bg) return run(name, k, 1, &g, &l);
@@ -426,9 +426,9 @@ inline void Engine::tp_reduce_at(int rows, const TpSum& a) {
     c.wait_ms[r] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
   }
   ++c.reduces[r];
-  int nn = (int)n, np = c.n;
+  int nn = (int)n, np = c.n, zd = a.zero_dst ? 1 : 0;
   if (p2p) tp_inbox_fence(c, r, h);
-  set_args(ks.add, 0, a.x, p2p ? tp_in_ : tp_host_, off, nn, np, stride);
+  set_args(ks.add, 0, a.x, p2p ? tp_in_ : tp_host_, off, nn, np, stride, zd);
   tp_run(a, "tp_add", ks.add, (n + 255) / 256 * 256, 256);
   c.half[r] = h ^ 1;
 }
@@ -505,12 +505,16 @@ inline void Engine::tp_reduce_rs(int rows, const TpSum& a) {
     ZE_CHECK(zeCommandListAppendMemoryCopy(zrt::imm(), c.host + off + (size_t)r * stride, a.part->ptr, n * 4, nullptr, 0, nullptr));
     barrier();
     ++c.reduces[r];
-    int np = N;
+    int np = N, zd = a.zero_dst ? 1 : 0;
     cl_ulong st = stride;
-    set_args(ks.add, 0, a.x, tp_host_, off, nn, np, st);
+    set_args(ks.add, 0, a.x, tp_host_, off, nn, np, st, zd);
     tp_run(a, "tp_add", ks.add, g1, l1);
     c.half[r] = h ^ 1;
     return;
+  }
+  if (a.zero_dst) {
+    set_args(ks.zero, 0, a.x, nn);
+    tp_run(a, "tp_zero", ks.zero, g1, l1);
   }
   const cl_ulong put_off = (cl_ulong)h * N * c.slot_floats * 2, str = stride, res_off = put_off + (cl_ulong)N * stride;
   set_args(ks.rs_sum, 0, a.x, a.part, tp_host_, put_off, str, N, r, ia, ib, tp_h_);
@@ -618,12 +622,16 @@ inline void Engine::tp_reduce_rs_pipe(int rows, const TpSum& a) {
     c.barrier(r);
     waited();
     ++c.reduces[r];
-    int np = N;
+    int np = N, zd = a.zero_dst ? 1 : 0;
     cl_ulong st = stride;
-    set_args(ks.add, 0, a.x, tp_host_, off, nn, np, st);
+    set_args(ks.add, 0, a.x, tp_host_, off, nn, np, st, zd);
     tp_run(a, "tp_add", ks.add, g1, l1);
     c.half[r] = h ^ 1;
     return;
+  }
+  if (a.zero_dst) {
+    set_args(ks.zero, 0, a.x, nn);
+    tp_run(a, "tp_zero", ks.zero, g1, l1);
   }
   // 3. piece by piece: once every GPU has put it, this GPU's own block summed (tp_rs_sum over the piece's values) and
   //    the piece's sums put by the copy list
@@ -696,7 +704,7 @@ inline void Engine::tpo_begin(int nch) {
     o.parts[0] = tp_part_;
     o.parts[1] = buf((size_t)max_chunk * E * 4);
     o.flag_r = from(tp_flag_, (size_t)r * sizeof(int));
-    o.ks = TpKs{cl_.kernel(tp_prog_, "tp_add"), cl_.kernel(tp_prog_, "tp_half"), cl_.kernel(tp_prog_, "tp_rs_sum"),
+    o.ks = TpKs{cl_.kernel(tp_prog_, "tp_add"), nullptr, cl_.kernel(tp_prog_, "tp_half"), cl_.kernel(tp_prog_, "tp_rs_sum"),
                 cl_.kernel(tp_prog_, "tp_rs_add"), cl_.kernel(tp_prog_, "tp_rs_add_r")};
     zrt::Dev& d = zrt::D();
     o.dev.dev = d.dev;
