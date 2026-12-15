@@ -37,7 +37,16 @@ struct ClRt {
     CL_CHECK(clGetPlatformIDs(np, plats.data(), nullptr));
     for (auto p : plats) {
       cl_uint nd = 0;
-      if (clGetDeviceIDs(p, CL_DEVICE_TYPE_GPU, 1, &device, &nd) == CL_SUCCESS && nd > 0) { platform = p; break; }
+      if (clGetDeviceIDs(p, CL_DEVICE_TYPE_GPU, 0, nullptr, &nd) == CL_SUCCESS && nd > 0) {
+        std::vector<cl_device_id> devs(nd);
+        if (clGetDeviceIDs(p, CL_DEVICE_TYPE_GPU, nd, devs.data(), nullptr) == CL_SUCCESS) {
+          int idx = 0;
+          if (const char* e = getenv("ARC_GPU_ORDER")) idx = std::max(0, std::min((int)nd - 1, atoi(e)));
+          device = devs[(size_t)idx];
+          platform = p;
+          break;
+        }
+      }
     }
     if (!platform) { zlog::eprintf("no OpenCL GPU found\n"); return false; }
     cl_int err;
