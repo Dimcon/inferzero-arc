@@ -760,9 +760,10 @@ void moe_rg(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
     // (ARC_MOE_RG_TM: the XMX form in tiles of x.rg_tm slots, over moe_scan's second list; the DP4a form, the first-use
     //  check's reference, keeps the 16-slot tiles: the same slots, each with the same steps, so the same bytes)
     const bool tm2 = x.rg_tm != 16;
-    cl_kernel kx = xdefs.empty() ? nullptr
-                                 : rgx_kernel(rgx_key(L, i), rg_opts + xdefs + (tm2 ? " -DRG_TM=" + std::to_string(x.rg_tm)
-                                                                                     : std::string()));
+    cl_kernel kx = xdefs.empty()
+                     ? nullptr
+                     : rgx_kernel(rgx_key(L, i), (rg_grf_e == 128 ? rg_defs : rg_opts) + xdefs +
+                                                     (tm2 ? " -DRG_TM=" + std::to_string(x.rg_tm) : std::string()));
     const bool x_check = kx && rgx_state_[rgx_key(L, i)] == 0;
     // (Flash Next: h rows of Fp = 768 for F = 640 values; the down projection's rows padded to Fp with zeros)
     const int Fp = hp.n_ff_exp_pad;
