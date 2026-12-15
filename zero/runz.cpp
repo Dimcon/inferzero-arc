@@ -445,14 +445,19 @@ static int run_pp(const std::string& model, const EngineOptions& eo, int gpus, c
   }
   if (prompt.empty()) { zlog::eprintf("no tokens\n"); return 1; }
   if (bench_pp > 0) pp.forward(prompt.data(), std::min((int)prompt.size(), 64));  // warm-up (kernels, page-in)
-  const int runs = bench_pp > 0 ? 3 : 1;
+  const int runs = bench_pp > 0 ? (getenv("ARC_BENCH_RUNS") ? std::max(1, atoi(getenv("ARC_BENCH_RUNS"))) : 3) : 1;
   std::vector<float> lg;
   for (int r = 0; r < runs; ++r) {
     if (bench_pp > 0) pp.reset();
     for (int s = 0; s < pp.stages(); ++s) pp.stage(s).profile = prof && !prof_gen && r == runs - 1;
+    if (zbisect::enabled() && r == runs - 1) zbisect::tracker().reset();
     const auto t0 = std::chrono::steady_clock::now();
     lg = pp.forward(prompt.data(), (int)prompt.size());
     const double ms = ms_since(t0);
+    if (zbisect::enabled() && r == runs - 1) {
+      zbisect::tracker().add_total((uint64_t)(ms * 1e6));
+      zbisect::tracker().print_json("prompt");
+    }
     printf("pp%zu run %d: %.1f ms  ->  %.1f tokens/s%s\n", prompt.size(), r, ms, prompt.size() / ms * 1000.0,
            prof && !prof_gen && r == runs - 1 ? " (profiled)" : "");
   }
@@ -483,6 +488,9 @@ static int run_pp(const std::string& model, const EngineOptions& eo, int gpus, c
   if (bench_pp > 0) tok = 1000;
   std::vector<int> gen;
   std::vector<double> step_ms;
+  if (zbisect::enabled()) zbisect::tracker().reset();
+  const std::vector<zrt::WhySnap> why0 = zrt::why_snap();
+  const uint64_t ln0 = zrt::launch_n, lt0 = zrt::launch_ns, sa0 = zrt::setarg_ns, sy0 = zrt::sync_n;
   const auto t1 = std::chrono::steady_clock::now();
   for (int i = 0; i < n_gen; ++i) {
     gen.push_back(tok);
@@ -495,6 +503,10 @@ static int run_pp(const std::string& model, const EngineOptions& eo, int gpus, c
   }
   if (dl) fclose(dl);
   const double gms = ms_since(t1);
+  if (zbisect::enabled() && !step_ms.empty()) {
+    zbisect::tracker().add_total((uint64_t)(gms * 1e6));
+    zbisect::tracker().print_json("generation");
+  }
   if (bench_pp <= 0) {
     printf("greedy:");
     for (int id : gen) printf(" %d", id);
@@ -507,6 +519,13 @@ static int run_pp(const std::string& model, const EngineOptions& eo, int gpus, c
     std::sort(st.begin(), st.end());
     printf("tg%zu: %.1f ms  ->  %.2f tokens/s | steps min %.1f, median %.1f ms%s\n", step_ms.size(), gms,
            step_ms.size() / gms * 1000.0, st.front(), st[st.size() / 2], prof_gen ? " (profiled: slower)" : "");
+    if (zrt::launch_stats) {
+      printf("launches: %.0f per token, host waits %.1f; host %.2f ms appending + %.2f ms setting arguments per token (%.1f us per launch)\n",
+             (double)(zrt::launch_n - ln0) / step_ms.size(), (double)(zrt::sync_n - sy0) / step_ms.size(),
+             (zrt::launch_ns - lt0) / 1e6 / step_ms.size(), (zrt::setarg_ns - sa0) / 1e6 / step_ms.size(),
+             (zrt::launch_ns - lt0 + zrt::setarg_ns - sa0) / 1e3 / std::max<uint64_t>(1, zrt::launch_n - ln0));
+      print_step_waits(why0, (int)step_ms.size());
+    }
   }
   if (prof_gen) {
     const std::string over = "(over " + std::to_string(step_ms.size()) + " generation steps)\n";
@@ -815,7 +834,7 @@ static int run_tp(const std::string& model, const EngineOptions& eo, int gpus, c
     tp.reset();
     tp.forward(&t, 1);
   }
-  const int runs = bench_pp > 0 ? 3 : 1;
+  const int runs = bench_pp > 0 ? (getenv("ARC_BENCH_RUNS") ? std::max(1, atoi(getenv("ARC_BENCH_RUNS"))) : 3) : 1;
   std::vector<float> lg;
   // (--prof / --prof-gen on the tensor split: each shard's events, collected on its own GPU)
   auto shard_prof = [&](bool on) { for (int r = 0; r < gpus; ++r) tp.shard(r).profile = on; };
@@ -832,11 +851,16 @@ static int run_tp(const std::string& model, const EngineOptions& eo, int gpus, c
   for (int r = 0; r < runs; ++r) {
     tp.reset();
     shard_prof(prof && !prof_gen && r == runs - 1);
+    if (zbisect::enabled() && r == runs - 1) zbisect::tracker().reset();
     const auto [w0, n0] = syncs();
     const auto t0 = std::chrono::steady_clock::now();
     lg = tp.forward(prompt.data(), (int)prompt.size());
     const double ms = ms_since(t0);
     const auto [w1, n1] = syncs();
+    if (zbisect::enabled() && r == runs - 1) {
+      zbisect::tracker().add_total((uint64_t)(ms * 1e6));
+      zbisect::tracker().print_json("prompt");
+    }
     printf("pp%zu run %d: %.1f ms  ->  %.1f tokens/s (sums: %lld, %.1f ms waiting)\n", prompt.size(), r, ms,
            prompt.size() / ms * 1000.0, (long long)(n1 - n0), w1 - w0);
   }
@@ -857,6 +881,9 @@ static int run_tp(const std::string& model, const EngineOptions& eo, int gpus, c
   std::vector<double> step_ms;
   const uint64_t b0 = read_bytes();
   const auto [w0, n0] = syncs();
+  if (zbisect::enabled()) zbisect::tracker().reset();
+  const std::vector<zrt::WhySnap> why0_tp = zrt::why_snap();
+  const uint64_t ln0_tp = zrt::launch_n, lt0_tp = zrt::launch_ns, sa0_tp = zrt::setarg_ns, sy0_tp = zrt::sync_n;
   const auto t1 = std::chrono::steady_clock::now();
   if (eo.mtp && tp.mtp_drafting() && bench_pp <= 0) {
     // speculative decoding with GPU 0's MTP block, as the one-GPU loop (run_main): drafts verified by one pass of every
@@ -913,6 +940,10 @@ static int run_tp(const std::string& model, const EngineOptions& eo, int gpus, c
   }
   if (dl) fclose(dl);
   const double gms = ms_since(t1);
+  if (zbisect::enabled() && !step_ms.empty()) {
+    zbisect::tracker().add_total((uint64_t)(gms * 1e6));
+    zbisect::tracker().print_json("generation");
+  }
   const auto [w1, n1] = syncs();
   if (bench_pp <= 0) {
     printf("greedy:");
@@ -930,6 +961,13 @@ static int run_tp(const std::string& model, const EngineOptions& eo, int gpus, c
     if (tp.comm().devsync) printf("(ARC_TP_DEVSYNC: the direct sums wait on the GPUs, not counted in that waiting time)\n");
     const double gb = (read_bytes() - b0) / 1e9;
     printf("weights read: %.0f MB per token over %d GPUs, %.1f GB/s together\n", gb * 1000 / step_ms.size(), gpus, gb / gms * 1000);
+    if (zrt::launch_stats) {
+      printf("launches: %.0f per token, host waits %.1f; host %.2f ms appending + %.2f ms setting arguments per token (%.1f us per launch)\n",
+             (double)(zrt::launch_n - ln0_tp) / step_ms.size(), (double)(zrt::sync_n - sy0_tp) / step_ms.size(),
+             (zrt::launch_ns - lt0_tp) / 1e6 / step_ms.size(), (zrt::setarg_ns - sa0_tp) / 1e6 / step_ms.size(),
+             (zrt::launch_ns - lt0_tp + zrt::setarg_ns - sa0_tp) / 1e3 / std::max<uint64_t>(1, zrt::launch_n - ln0_tp));
+      print_step_waits(why0_tp, (int)step_ms.size());
+    }
   }
   if (prof_gen) {
     printf("(over %zu generation steps, profiled: slower)\n", step_ms.size());
@@ -2465,10 +2503,15 @@ static int run_main(int argc, char** argv) {
       eng.reset();
       eng.prof_clear();
       eng.profile = prof && r == runs - 1;
+      if (zbisect::enabled() && r == runs - 1) zbisect::tracker().reset();
       const uint64_t ab0 = gemm::act_bytes_n.load();
       auto t0 = std::chrono::steady_clock::now();
       eng.forward(bt.data(), bench_pp);
       double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      if (zbisect::enabled() && r == runs - 1) {
+        zbisect::tracker().add_total((uint64_t)(ms * 1e6));
+        zbisect::tracker().print_json("prompt");
+      }
       printf("pp%d run %d: %.1f ms  ->  %.1f tokens/s\n", bench_pp, r, ms, bench_pp / ms * 1000.0);
       // (ARC_LAUNCH_STATS: the planned products' activation bytes of the prompt, a pass of bench_pp rows; the last run's)
       if (zrt::launch_stats && r == runs - 1)
@@ -2523,6 +2566,7 @@ static int run_main(int argc, char** argv) {
     const uint64_t ln0 = zrt::launch_n, lt0 = zrt::launch_ns, sa0 = zrt::setarg_ns, sy0 = zrt::sync_n;
     const uint64_t ab0 = gemm::act_bytes_n.load();
     const std::vector<zrt::WhySnap> why0 = zrt::why_snap();
+    if (zbisect::enabled()) zbisect::tracker().reset();
     auto t0 = std::chrono::steady_clock::now();
     for (int i = 0; i < n_gen; ++i) {
       const auto ts = std::chrono::steady_clock::now();
@@ -2530,6 +2574,10 @@ static int run_main(int argc, char** argv) {
       step_ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts).count());
     }
     double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (zbisect::enabled() && n_gen > 0) {
+      zbisect::tracker().add_total((uint64_t)(ms * 1e6));
+      zbisect::tracker().print_json("generation");
+    }
     // (--n 0: the prompt only; the summary reads step_ms[0], which crashed before the pp lines were flushed, 2026-11-12)
     if (n_gen > 0) {
       printf("tg%d: %.1f ms  ->  %.2f tokens/s\n", n_gen, ms, n_gen / ms * 1000.0);

@@ -25,7 +25,8 @@ declare -A SRC=([runz]=zero/runz.cpp [serverz]=zero/serverz.cpp [mgpu_probe]=zer
                 [event_probe]=zero/event_probe.cpp [grf_probe]=zero/grf_probe.cpp
                 [moe_bench]=bench/moe_bench.cpp [hc_bench]=bench/hc_bench.cpp [gdn_bench]=bench/gdn_bench.cpp
                 [attn_bench]=bench/attn_bench.cpp [attn_dec_bench]=bench/attn_dec_bench.cpp
-                [gemm_w8_bench]=bench/gemm_w8_bench.cpp [gemv_bench]=bench/gemv_bench.cpp)
+                [gemm_w8_bench]=bench/gemm_w8_bench.cpp [gemv_bench]=bench/gemv_bench.cpp
+                [hotpath_bisect]=bench/hotpath_bisect.cpp)
 targets=("$@")
 # (membw_probe: the GPU's plain read rate; clinfo: the GPU, its driver and EUs. bench/gemv_probe.sh reads both, and a
 #  Linux build without them printed "GPU ?, driver ?, 0 EUs" and skipped the read-rate rows; #121, 2026-12-07)

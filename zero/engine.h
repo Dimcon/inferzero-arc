@@ -8,6 +8,7 @@
 // budget, otherwise decoded just in time before each GEMM (zero/kernels/decode.cl). Q8_0 uses its own repacked form.
 #pragma once
 #include "clrt.h"
+#include "bisect.h"
 #include "xcache.h"
 #include "npu/npu_rt.h"  // (the NPU experiment, ARC_NPU=1: zero/npu/engine_npu.h)
 #include "../src/gguf.h"
@@ -1220,16 +1221,24 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       const int Mp = T >= 128 ? std::min((T + 127) / 128 * 128, max_chunk) : (T + 15) / 16 * 16;
       if (by_layer) keep_block();
       ring_guard(T);  // (Gemma: a snapshot's rings' window copied before this chunk overwrites it)
-      if (pp_first()) embed(tokens + c0, T, Mp);
-      else {
-        pp_load(c0, T, Mp, x_);  // (a layer split's later stage: the stage before's rows)
-        if (has_ple()) ple_embed_tokens(tokens + c0, T);
+      {
+        zbisect::Scope bs_emb(pp_first() ? "embed_ple" : "pp_load_ple", [] { zrt::sync(); }, 2);
+        if (pp_first()) embed(tokens + c0, T, Mp);
+        else {
+          pp_load(c0, T, Mp, x_);  // (a layer split's later stage: the stage before's rows)
+          if (has_ple()) ple_embed_tokens(tokens + c0, T);
+        }
       }
       if (T >= 128) ple_read_ahead(tokens + c0 + T, std::min(step, n - c0 - T + more));
       media_pos(tokens + c0, T);
       const bool marks = progress && T >= mark_min && pp_first() && pp_last();
       for (auto& L : layers_) {
-        run_layer(L, T, Mp);
+        const char* hname = L.il < hp.n_layer / 2 ? "layers_half0" : "layers_half1";
+        const int hsync = (L.il == hp.n_layer / 2 - 1 || L.il == hp.n_layer - 1) ? 2 : 3;
+        {
+          zbisect::Scope bs_half(hname, [] { zrt::sync(); }, hsync);
+          run_layer(L, T, Mp);
+        }
         const size_t ln = (size_t)(&L - layers_.data()) + 1;
         if (marks && (ln % mark_every == 0 || ln == layers_.size()))
           zrt::mark_add(c0 + (int64_t)((double)T * ln / layers_.size()));
@@ -1238,12 +1247,16 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       pos += T;
       x_rows_ = T;
       if (!pp_last()) {  // (an earlier stage: its rows to the next one, no head)
+        zbisect::Scope bs_save("pp_save", [] { zrt::sync(); }, 2);
         pp_save(c0, T, x_);
         if (profile) collect_profile();
         continue;
       }
       if (mtp_block_) mtp_prefill(tokens + c0, T, Mp, pos - T);
-      if (c0 + T >= n) head(T);
+      if (c0 + T >= n) {
+        zbisect::Scope bs_hd("head", [] { zrt::sync(); }, 2);
+        head(T);
+      }
       if (profile) collect_profile();
     }
     if (!pp_last()) {
@@ -1251,9 +1264,11 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       collect_profile();
       return none;
     }
-    if (!skip_logits_read())  // (engine_compact.h: the caller compacts the row on the GPU instead)
+    if (!skip_logits_read()) {  // (engine_compact.h: the caller compacts the row on the GPU instead)
+      zbisect::Scope bs_lr("logits_read", [] { zrt::sync(); }, 2);
       CL_CHECK(clEnqueueReadBuffer(cl_.queue, logits_, CL_TRUE, 0, (size_t)n_logits() * 4, logits_host_.data(), 0,
                                    nullptr, nullptr));
+    }
     collect_profile();
     return host_rows(logits_host_);
   }
@@ -2322,22 +2337,39 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     if (hp.hc) {  // Flash Next: each block reads the mixed streams and adds its output to every stream
       // (ARC_HC_RINV: each combine tagged 2 il + block; a mixer takes the streams' 1 / rms from the combine just before
       //  it, the tag it names: the previous layer's FFN combine, none before the first layer or the PLE layer's block)
-      if (L.il == hp.ple_layer) ple_block(L, T, Mp);
+      if (L.il == hp.ple_layer) {
+        zbisect::Scope bs_ple("ple_block", [] { zrt::sync(); }, 3);
+        ple_block(L, T, Mp);
+      }
       // (ARC_HC_LFUSE: the previous layer's FFN combine, left to this mixer (below); a pending one for another layer
       //  belongs to rows a cancel discarded: dropped)
       const int cmb0 = hc_pend_ld_ >= 0 && hc_pend_il_ + 1 == L.il ? hc_pend_ld_ : -1;
       hc_pend_ld_ = -1;
-      hc_mix(L.hc_norm[0], L.hc_down[0], L.hc_up[0], T, Mp, act32_for(false), 0,
-             L.il == hp.ple_layer ? -1 : 2 * L.il - 1, cmb0);
+      {
+        zbisect::Scope bs_hm0("hc_attn_mix", [] { zrt::sync(); }, 3);
+        hc_mix(L.hc_norm[0], L.hc_down[0], L.hc_up[0], T, Mp, act32_for(false), 0,
+               L.il == hp.ple_layer ? -1 : 2 * L.il - 1, cmb0);
+      }
       if (dfl_) dfl_capture(L.il - 1, T, Mp, true);  // (quantized again for fc: the same rows, aq_ unchanged)
-      if (hp.recurrent(L.il)) layer_gdn(L, T, Mp);
-      else layer_attn(L, T, Mp);
+      if (hp.recurrent(L.il)) {
+        zbisect::Scope bs_gdn("gdn", [] { zrt::sync(); }, 3);
+        layer_gdn(L, T, Mp);
+      } else {
+        zbisect::Scope bs_att("attn", [] { zrt::sync(); }, 3);
+        layer_attn(L, T, Mp);
+      }
       // (ARC_HC_CFUSE: one row's combine done inside the FFN mixer right after it, hc_mix's cmb_ld; not with the debug
       //  rows, which read the streams between)
       const bool cfuse = hc_cfuse_ok(T) && !dbg_rows;
-      if (!cfuse) hc_combine(L.hc_down[0].N, T, 2 * L.il);
+      if (!cfuse) {
+        zbisect::Scope bs_hc0("hc_attn_cmb", [] { zrt::sync(); }, 3);
+        hc_combine(L.hc_down[0].N, T, 2 * L.il);
+      }
       if (dbg_rows) dbg_row(T - 1);
-      hc_mix(L.hc_norm[1], L.hc_down[1], L.hc_up[1], T, Mp, 1, 0, 2 * L.il, cfuse ? L.hc_down[0].N : -1);
+      {
+        zbisect::Scope bs_hm1("hc_ffn_mix", [] { zrt::sync(); }, 3);
+        hc_mix(L.hc_norm[1], L.hc_down[1], L.hc_up[1], T, Mp, 1, 0, 2 * L.il, cfuse ? L.hc_down[0].N : -1);
+      }
       static const int dbg_mix = getenv("ARC_DBG_MOE") ? atoi(getenv("ARC_DBG_MOE")) : -1;
       if (L.il == dbg_mix && T > 1) {  // (debug: the FFN mixer's output and inject logits of the last row)
         const int E = hp.n_embd, LD = L.hc_down[1].N;
@@ -2348,7 +2380,10 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
         fwrite(a.data(), 4, E, f); fwrite(b.data() + hp.hc_lr, 4, hp.hc_n, f); fwrite(b.data(), 4, hp.hc_lr, f);
         fclose(f);
       }
-      layer_moe(L, T, Mp);
+      {
+        zbisect::Scope bs_moe("moe", [] { zrt::sync(); }, 3);
+        layer_moe(L, T, Mp);
+      }
       // (ARC_HC_LFUSE, 2026-12-09: one row's FFN combine done inside the next layer's attention mixer, as ARC_HC_CFUSE
       //  does the attention combine inside the FFN mixer: one launch fewer a layer, bit for bit. Only where the next
       //  run_layer is the next layer on the same row: not the last layer (the head, a layer split's stage end and the
@@ -2359,7 +2394,10 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
         hc_pend_il_ = L.il;
         return;
       }
-      hc_combine(L.hc_down[1].N, T, 2 * L.il + 1);
+      {
+        zbisect::Scope bs_hc1("hc_ffn_cmb", [] { zrt::sync(); }, 3);
+        hc_combine(L.hc_down[1].N, T, 2 * L.il + 1);
+      }
       if (dbg_rows) dbg_row(T - 1);
       if (dfl_) dfl_capture(L.il, T, Mp);
       return;

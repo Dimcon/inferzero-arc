@@ -225,6 +225,8 @@ class PpEngine {
         Engine& e = *stages_[r];
         e.pp_in_ = r ? rows_[r - 1].data() : nullptr;
         e.pp_out_ = r + 1 < S ? &rows_[r] : nullptr;
+        const char* sname = r == 0 ? "pp_stage_0" : r == 1 ? "pp_stage_1" : "pp_stage_n";
+        zbisect::Scope bs_st(sname, [] { zrt::sync(); }, 2);
         const std::vector<float>& l = e.forward(tokens, n);
         if (r + 1 == S) return l;
       }

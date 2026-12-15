@@ -352,6 +352,7 @@ inline void Engine::tp_run(const TpSum& a, const char* name, cl_kernel k, size_t
 }
 
 inline void Engine::tp_reduce_at(int rows, const TpSum& a) {
+  zbisect::Scope bs_tp("tp_reduce", [] {}, 99);
   TpComm& c = *tp_;
   const int r = opt.tp_rank, E = hp.n_embd;
   {  // (tests of the failsafe: ARC_TP_HANG=r:k, shard r stops for good at its k-th sum, as a GPU that hangs;
