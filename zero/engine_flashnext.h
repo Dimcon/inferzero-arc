@@ -29,26 +29,28 @@
     static const bool on = !getenv("ARC_HC_CFUSE") || atoi(getenv("ARC_HC_CFUSE")) != 0;
     return on;
   }
-  // ARC_HC_PREFILL_FUSE=0/1 (Spec 0003 REQ-3, opt-in, bit-for-bit): on prompt chunks (T > 8), fuse hc_combine into
-  // hc_norm_quant (-DHC_NORM_CMB) and run hc_gate_mean_quant with coalesced SLM transpose (-DHC_MIX_SLM) and zero idle
-  // sub-groups (lws = min(256, (E / 256) * 16)).
+  // ARC_HC_PREFILL_FUSE=0/1 (Spec 0003 REQ-3, default 1 on BMG-G21, bit-for-bit): on prompt chunks (T > 8), fuse
+  // hc_combine into hc_norm_quant (-DHC_NORM_CMB) and run hc_gate_mean_quant with coalesced SLM transpose (-DHC_MIX_SLM)
+  // and zero idle sub-groups (lws = min(256, (E / 256) * 16)).
   static bool hc_prefill_fuse_on() {
-    static const bool on = getenv("ARC_HC_PREFILL_FUSE") && atoi(getenv("ARC_HC_PREFILL_FUSE")) != 0;
-    return on;
+    static const int e = getenv("ARC_HC_PREFILL_FUSE") ? (atoi(getenv("ARC_HC_PREFILL_FUSE")) != 0 ? 1 : 0) : -1;
+    return e >= 0 ? e == 1 : zrt::bmg_g21();
   }
-  // ARC_HC_W8_1PASS=0/1/2 (Spec 0003 REQ-3, opt-in): on prompt chunks with ARC_HC_W8=1, skip the 2nd residual
-  // quantization & 2nd GEMM pass. 1 = 1-pass both hc_down & hc_up; 2 = 1-pass hc_up only (keeps hc_down 2-pass).
+  // ARC_HC_W8_1PASS=0/1/2 (Spec 0003 REQ-3, default 1 on BMG-G21): on prompt chunks with ARC_HC_W8=1, skip the 2nd
+  // residual quantization & 2nd GEMM pass. 1 = 1-pass both hc_down & hc_up; 2 = 1-pass hc_up only (keeps hc_down 2-pass).
   static int hc_w8_1pass_mode() {
-    static const int m = getenv("ARC_HC_W8_1PASS") ? atoi(getenv("ARC_HC_W8_1PASS")) : 0;
+    static const int e = getenv("ARC_HC_W8_1PASS") ? atoi(getenv("ARC_HC_W8_1PASS")) : -1;
+    const int m = e >= 0 ? e : (zrt::bmg_g21() ? 1 : 0);
     return (m == 1 || m == 2) ? m : 0;
   }
-  // ARC_HC_UP_FUSEQ=0/1/2 (Spec 0003 REQ-3, opt-in, bit-for-bit): on single-token decode (T == 1, act32 == 1), fuse
-  // quant_rows(hco_) directly into hc_up1 via SLM + sub-group reductions with ZERO global atomics and ZERO inter-WG
-  // fences (local size 512 = 32 sub-groups/WG = 1 or 2 complete act32 blocks/WG; 1 = 32 cols/WG, 2 = 64 cols/WG).
+  // ARC_HC_UP_FUSEQ=0/1/2 (Spec 0003 REQ-3, default 2 on BMG-G21, bit-for-bit): on single-token decode (T == 1,
+  // act32 == 1), fuse quant_rows(hco_) directly into hc_up1 via SLM + sub-group reductions with ZERO global atomics and
+  // ZERO inter-WG fences (local size 512 = 32 sub-groups/WG = 1 or 2 complete act32 blocks/WG; 1 = 32 cols/WG, 2 = 64 cols/WG).
   int hc_up_fuseq_mode(int T, int act32) const {
-    static const int env = getenv("ARC_HC_UP_FUSEQ") ? atoi(getenv("ARC_HC_UP_FUSEQ")) : 0;
-    if (env <= 0 || T != 1 || act32 != 1 || (hp.n_embd % 32) != 0) return 0;
-    return (env >= 2 && (hp.n_embd % 64) == 0) ? 2 : 1;
+    static const int e = getenv("ARC_HC_UP_FUSEQ") ? atoi(getenv("ARC_HC_UP_FUSEQ")) : -1;
+    const int mode = e >= 0 ? e : (zrt::bmg_g21() ? 2 : 0);
+    if (mode <= 0 || T != 1 || act32 != 1 || (hp.n_embd % 32) != 0) return 0;
+    return (mode >= 2 && (hp.n_embd % 64) == 0) ? 2 : 1;
   }
   // ARC_HC_KS=8/4 (Spec 0003 REQ-3, opt-in): K-slice count for single-token hc_down1/hc_up1 (default 8; 4 fits in one
   // wave on 1,280-thread BMG-G21 and avoids double-reading res/out when SL == E).

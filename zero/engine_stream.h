@@ -17,12 +17,12 @@
   }
   // Spec 0003 REQ-2 (Track B): versioned XMX-native sidecar repacking (ARC_MOE_REPACK=0/1; default 1 on BMG-G21 with
   // automatic >= need + 5 GiB disk-headroom fallback to 0 so tight drives are never filled).
-  // Per-type toggles when ARC_MOE_REPACK=1: Q6_K -> Q6_0 (default 1), Q4_K -> Q4_0 (default 1), Q5_K -> Q5_0X (default 0).
+  // Per-type toggles when ARC_MOE_REPACK=1: Q6_K -> Q6_0 (default 1), Q5_K -> Q5_0X (default 1), Q4_K -> Q4_0 (default 1).
   static bool moe_repack_cfg(bool& q4, bool& q5, bool& q6) {
     static const int on_e = getenv("ARC_MOE_REPACK") ? (atoi(getenv("ARC_MOE_REPACK")) != 0 ? 1 : 0) : -1;
     const bool on = on_e >= 0 ? on_e == 1 : zrt::bmg_g21();
     static const bool r6 = !getenv("ARC_MOE_REPACK_Q6K") || atoi(getenv("ARC_MOE_REPACK_Q6K")) != 0;
-    static const bool r5 = getenv("ARC_MOE_REPACK_Q5K") && atoi(getenv("ARC_MOE_REPACK_Q5K")) != 0;
+    static const bool r5 = !getenv("ARC_MOE_REPACK_Q5K") || atoi(getenv("ARC_MOE_REPACK_Q5K")) != 0;
     static const bool r4 = !getenv("ARC_MOE_REPACK_Q4K") || atoi(getenv("ARC_MOE_REPACK_Q4K")) != 0;
     q4 = on && r4;
     q5 = on && r5;
