@@ -36,7 +36,8 @@ inline float situ_act(float g, float u) {
 #define MOE_MIN 1  // (types with per-block mins: the activation sums per 16 are computed here, there is no absum)
 #endif
 // (types with a vector decoder, vblock: the block is read straight into registers instead of a staged window)
-#if (VB_TYPE || defined(GRID_OFF)) && !defined(MOE_WINDOW)
+// (-DMOE_VB_KQ, Spec 0003 Track A: Q4_K / Q5_K decode TM 1 through vblock / MOE_T1 instead of SLM window + barriers)
+#if (VB_TYPE || defined(GRID_OFF) || (defined(MOE_VB_KQ) && (QT == Q4_K || QT == Q5_K))) && !defined(MOE_WINDOW)
 #define MOE_VB 1
 #endif
 inline void moe_stage(__local uint* lgrid, __local uint* laux, __global const uint* tabs) {
@@ -821,18 +822,28 @@ __kernel void moe_down_q(__global const uchar* rd, int N, int K, __global const 
 #define RG_Q2A 0
 #define RG_Q2S 0
 #endif
+#ifndef RG_Q2B
+#define RG_Q2B 0
+#endif
 #define RG_B(x, i) intel_sub_group_shuffle((x), (i))
 // (Q4_0 / Q8_0: each 32-block read straight from global memory with vblock, gemv_v's decoder, instead of copying the
 // whole superblock into registers first: that copy (36 / 68 words per lane) made moe_rg spill 2.6 KB per thread on
 // Gemma 4's Q4_0 experts. The same bytes and the same weights: bit-identical. -DRG_COPY: the copy, for A/B)
 // (IQ4_XS in the 32 / 64-slot tiles too: its superblock copy (34 words a lane) beside 32 / 64 slots' sums spilled)
-#if (QT == Q4_0 || QT == Q8_0 || RG_MIN || (RG_TK > 1 && QT == IQ4_XS)) && !defined(RG_COPY)
+// (-DRG_SLM_KQ, Spec 0003 Track A: Q4_K / Q5_K on 16-lane XMX use coalesced lsbu[16][BBP/4] SLM staging instead of
+//  strided uncoalesced global vblock loads)
+#if (QT == Q4_0 || QT == Q8_0 || (RG_MIN && !defined(RG_SLM_KQ)) || (RG_TK > 1 && QT == IQ4_XS)) && !defined(RG_COPY)
 #define RG_VB 1
 #endif
 #ifdef XCACHE
 #define XARGS_RG , __global const ulong* xaddr, int xoff
 #else
 #define XARGS_RG
+#endif
+#ifdef RG_ABSUM
+#define ABSUM_ARG , __global const short* restrict absum
+#else
+#define ABSUM_ARG
 #endif
 // -DRG_XMX (the plan's X1, 2026-11-17; zero/xe2/engine_moe_xw.h): the types with one scale per 32 values (RG_SC32:
 // IQ4_XS, IQ3_S, IQ3_XXS, IQ2_XXS and the per-32 float types) take each 64-value chunk's dot products as int8 DPAS
@@ -1079,7 +1090,7 @@ __kernel void moe_rg(__global const uchar* raw, int N, int K, __global const uin
                      __global const float* restrict asc, __global float* restrict C, int M, int ldc, int accumulate,
                      __global const int* restrict tiles, __global const int* restrict tstart, int ne,
                      __global const int* restrict rowmap, int use_map, __global const float* restrict rowscale,
-                     int use_scale, int kv XARGS_RG SITU_ARG) {
+                     int use_scale, int kv XARGS_RG ABSUM_ARG SITU_ARG) {
   const int gy = get_group_id(1), ngy = get_num_groups(1);
   if (tstart[0] + gy >= tstart[ne]) return;  // (no tile for this work-group: before the staging)
 #ifdef GRID_OFF
@@ -1188,15 +1199,83 @@ __kernel void moe_rg(__global const uchar* raw, int N, int K, __global const uin
         for (int ps = 0; ps < RG_NP; ++ps) {  // (-DRG_Q2A: the values' pass, then the residual's, on the same weights)
         __global const char* restrict aqp = aq + (ps ? RG_Q2A : 0);
         __global const float* restrict ascp = asc + (ps ? RG_Q2S : 0);
+#ifdef RG_ABSUM
+        __global const short* restrict abp = absum + (ps ? RG_Q2B : 0);
+#endif
 #if RG_TK == 1
         const float avl = ascp[((size_t)s * 8 + 2 * j) * M + tokl], avh = ascp[((size_t)s * 8 + 2 * j + 1) * M + tokl];
+#if defined(RG_ABSUM) && RG_MIN
+#if RG_ABSUM == 2
+        const short4 sm = vload4(0, abp + (((size_t)s * 4 + j) * M + tokl) * 4);
+        const int svl = (int)sm.s0 + (int)sm.s1, svh = (int)sm.s2 + (int)sm.s3;
+#else
+        const size_t ab0 = ((size_t)s * 16 + 4 * j) * M + tokl;
+        const int svl = (int)abp[ab0] + (int)abp[ab0 + M];
+        const int svh = (int)abp[ab0 + 2 * M] + (int)abp[ab0 + 3 * M];
+#endif
+#endif
 #else
         float avl[RG_TK], avh[RG_TK];
-#pragma unroll
-        for (int k = 0; k < RG_TK; ++k)
-          avl[k] = ascp[((size_t)s * 8 + 2 * j) * M + tokl[k]], avh[k] = ascp[((size_t)s * 8 + 2 * j + 1) * M + tokl[k]];
+#if defined(RG_ABSUM) && RG_MIN
+        int svl[RG_TK], svh[RG_TK];
 #endif
-#if defined(RG_XMX) && (RG_SC32 || RG_MIN)
+#pragma unroll
+        for (int k = 0; k < RG_TK; ++k) {
+          avl[k] = ascp[((size_t)s * 8 + 2 * j) * M + tokl[k]], avh[k] = ascp[((size_t)s * 8 + 2 * j + 1) * M + tokl[k]];
+#if defined(RG_ABSUM) && RG_MIN
+#if RG_ABSUM == 2
+          const short4 sm = vload4(0, abp + (((size_t)s * 4 + j) * M + tokl[k]) * 4);
+          svl[k] = (int)sm.s0 + (int)sm.s1;
+          svh[k] = (int)sm.s2 + (int)sm.s3;
+#else
+          const size_t ab0 = ((size_t)s * 16 + 4 * j) * M + tokl[k];
+          svl[k] = (int)abp[ab0] + (int)abp[ab0 + M];
+          svh[k] = (int)abp[ab0 + 2 * M] + (int)abp[ab0 + 3 * M];
+#endif
+#endif
+        }
+#endif
+#if defined(RG_XMX) && (RG_SC32 || RG_MIN || QT == Q6_K)
+#if QT == Q6_K
+        // (Spec 0003 Track A: exact 16-lane XMX for Q6_K per-16 scales via two half-k DPASes per 32-block; bit-exact to DP4a)
+        const int8 blo0 = as_int8((uint8)(lo[0], lo[1], lo[2], lo[3], 0u, 0u, 0u, 0u));
+        const int8 blo1 = as_int8((uint8)(0u, 0u, 0u, 0u, lo[4], lo[5], lo[6], lo[7]));
+        const int8 bhi0 = as_int8((uint8)(hi[0], hi[1], hi[2], hi[3], 0u, 0u, 0u, 0u));
+        const int8 bhi1 = as_int8((uint8)(0u, 0u, 0u, 0u, hi[4], hi[5], hi[6], hi[7]));
+#pragma unroll
+        for (int tg = 0; tg < RG_TH / 8; ++tg) {
+          short al[8], ah[8];
+#pragma unroll
+          for (int r = 0; r < 8; ++r) {
+            __global const ushort* ap = (__global const ushort*)(aqp + (size_t)RG_S(tokl, h0 + tg * 8 + r) * K + s * 256 + j * 64);
+            al[r] = as_short(intel_sub_group_block_read_us(ap));
+            ah[r] = as_short(intel_sub_group_block_read_us(ap + 16));
+          }
+          const short8 xal = (short8)(al[0], al[1], al[2], al[3], al[4], al[5], al[6], al[7]);
+          const short8 xah = (short8)(ah[0], ah[1], ah[2], ah[3], ah[4], ah[5], ah[6], ah[7]);
+          const int8 x0 = rg_mad(xal, blo0);
+          const int8 x1 = rg_mad(xal, blo1);
+          const int plo[8] = {
+            x0.s0 * (short)a0 + x1.s0 * (short)a1, x0.s1 * (short)a0 + x1.s1 * (short)a1,
+            x0.s2 * (short)a0 + x1.s2 * (short)a1, x0.s3 * (short)a0 + x1.s3 * (short)a1,
+            x0.s4 * (short)a0 + x1.s4 * (short)a1, x0.s5 * (short)a0 + x1.s5 * (short)a1,
+            x0.s6 * (short)a0 + x1.s6 * (short)a1, x0.s7 * (short)a0 + x1.s7 * (short)a1
+          };
+          const int8 x2 = rg_mad(xah, bhi0);
+          const int8 x3 = rg_mad(xah, bhi1);
+          const int phi[8] = {
+            x2.s0 * (short)b0 + x3.s0 * (short)b1, x2.s1 * (short)b0 + x3.s1 * (short)b1,
+            x2.s2 * (short)b0 + x3.s2 * (short)b1, x2.s3 * (short)b0 + x3.s3 * (short)b1,
+            x2.s4 * (short)b0 + x3.s4 * (short)b1, x2.s5 * (short)b0 + x3.s5 * (short)b1,
+            x2.s6 * (short)b0 + x3.s6 * (short)b1, x2.s7 * (short)b0 + x3.s7 * (short)b1
+          };
+#pragma unroll
+          for (int r = 0; r < 8; ++r) {
+            const int m = tg * 8 + r;
+            tq[ps][m] = fma(RG_S(avl, h0 + m), (float)plo[r], fma(RG_S(avh, h0 + m), (float)phi[r], tq[ps][m]));
+          }
+        }
+#else
         // (X1: the tile's 16 tokens as two DPAS row groups of 8; per token the same float steps as below)
         const int8 blo = as_int8((uint8)(lo[0], lo[1], lo[2], lo[3], lo[4], lo[5], lo[6], lo[7]));
         const int8 bhi = as_int8((uint8)(hi[0], hi[1], hi[2], hi[3], hi[4], hi[5], hi[6], hi[7]));
@@ -1215,7 +1294,7 @@ __kernel void moe_rg(__global const uchar* raw, int N, int K, __global const uin
           const int8 x1 = rg_mad(xah, bhi);
           const int cv0[8] = {x0.s0, x0.s1, x0.s2, x0.s3, x0.s4, x0.s5, x0.s6, x0.s7};
           const int cv1[8] = {x1.s0, x1.s1, x1.s2, x1.s3, x1.s4, x1.s5, x1.s6, x1.s7};
-#if RG_MIN
+#if RG_MIN && !defined(RG_ABSUM)
           // (Q4_K / Q5_K, 2026-12-08: each token's activation sum over the 32-block, the mins' term, as a DPAS
           //  against ones: every column gets the row's sum, exact in int as the DP4a form's shuffles)
           const int8 s0 = rg_mad(xal, (int8)(0x01010101)), s1 = rg_mad(xah, (int8)(0x01010101));
@@ -1229,8 +1308,13 @@ __kernel void moe_rg(__global const uchar* raw, int N, int K, __global const uin
             res[ps][m] = fma(RG_S(avl, h0 + m) * dl, (float)cv0[r], fma(RG_S(avh, h0 + m) * d, (float)cv1[r], res[ps][m]));
 #elif RG_MIN
             // (the DP4a form's steps below, the same integers: bit for bit)
-            const float tlo = dl * (float)(cv0[r] * a0) - dmin * (float)(mn0 * sv0[r]);
-            const float thi = d * (float)(cv1[r] * b0) - dmin * (float)(hm0 * sv1[r]);
+#ifdef RG_ABSUM
+            const int sv0_r = RG_S(svl, h0 + m), sv1_r = RG_S(svh, h0 + m);
+#else
+            const int sv0_r = sv0[r], sv1_r = sv1[r];
+#endif
+            const float tlo = dl * (float)(cv0[r] * a0) - dmin * (float)(mn0 * sv0_r);
+            const float thi = d * (float)(cv1[r] * b0) - dmin * (float)(hm0 * sv1_r);
             res[ps][m] = fma(RG_S(avl, h0 + m), tlo, fma(RG_S(avh, h0 + m), thi, res[ps][m]));
 #else
             const float plo = (float)cv0[r] * (float)a0, phi = (float)cv1[r] * (float)b0;
@@ -1238,6 +1322,7 @@ __kernel void moe_rg(__global const uchar* raw, int N, int K, __global const uin
 #endif
           }
         }
+#endif  // QT == Q6_K
 #else
 #pragma unroll
         for (int mg = 0; mg < RG_TH; mg += RG_TP) {

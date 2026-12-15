@@ -42,13 +42,15 @@
   //  ARC_MOE_RG_KQ is on, moe_rg_type, and the first-use check compares with that DP4a form)
   bool rgx_type(uint32_t t) const {
     return t == GGML_IQ4_XS || t == GGML_IQ3_S || t == GGML_IQ3_XXS || t == GGML_IQ2_XXS || is_per32_type(t) ||
-           ((t == GGML_Q4_K || t == GGML_Q5_K) && !cl_.sg8);
+           ((t == GGML_Q4_K || t == GGML_Q5_K) && !cl_.sg8) ||
+           (t == GGML_Q6_K && !cl_.sg8 && moe_q6k_xmx_on());
   }
   std::map<uint32_t, int> rgx_state_;  // (per form, rgx_key: 0 not checked yet, 1 the XMX form passed, -1 it differed)
-  // (the form: the expert type x 2, + 1 for Inkling 2's up pass, built with -DMOE_SITU (I1.7 step 4), so that variant
-  //  gets its own first-use check; keyed by the type alone, the gate pass's check stood for it. The Researcher's review
-  //  of 117c938. Other models: one form a type, as before)
-  uint32_t rgx_key(const Layer& L, int i) const { return L.ex_type[i] * 2u + (hp.inkling && i == 1 ? 1u : 0u); }
+  // (the form: the expert type x 4, + 1 for Inkling 2's up pass (-DMOE_SITU), + 2 for down (i == 2, RG_ABSUM=2 msum_
+  //  vs RG_ABSUM=1 absum_), so each variant gets its own bit-exact first-use check)
+  uint32_t rgx_key(const Layer& L, int i) const {
+    return L.ex_type[i] * 4u + (hp.inkling && i == 1 ? 1u : 0u) + (i == 2 ? 2u : 0u);
+  }
   cl_mem rgx_scratch_ = nullptr;
   size_t rgx_scratch_bytes_ = 0;
   // the layer takes moe_rg for this matrix on XMX (or will check it now)
@@ -66,7 +68,7 @@
   }
   // the XMX kernel, built without ending the process if the driver cannot (cl_.soft_fail): DP4a kept for the type
   cl_kernel rgx_kernel(uint32_t key, const std::string& opts) {
-    const uint32_t type = key / 2;
+    const uint32_t type = key / 4;
     struct Soft { bool& f; bool was; ~Soft() { f = was; } } soft{cl_.soft_fail, cl_.soft_fail};
     cl_.soft_fail = true;
     try {
@@ -90,7 +92,7 @@
   template <class Run>
   void rgx_first_use(uint32_t key, cl_mem C, size_t cbytes, cl_kernel k_dp4a, cl_kernel k_xmx, const Run& run) {
     zrt::LaunchReal real_;  // (run for real under runz --spill-dry: zero/clrt.h)
-    const uint32_t type = key / 2;  // (rgx_key: the type x 2, + 1 for Inkling's situ up pass)
+    const uint32_t type = key / 4;  // (rgx_key: type x 4 + situ + down)
     // (the copy is outside the memory plan: on a nearly full card its allocation may fail, which ends the process
     //  unless zrt::oom_throws is set; so it throws here and a failure keeps DP4a for this type, as a failed build
     //  does; freed on every way out, an exception from a run or a read included. A Gemini review, 2026-11-17)
