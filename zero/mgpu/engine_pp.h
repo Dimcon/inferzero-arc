@@ -237,6 +237,12 @@ class PpEngine {
     static const std::vector<float> none;
     return none;
   }
+  const std::vector<float>& logits_at(int row) {
+    zrt::Dev* const saved = zrt::cur;
+    struct Back { zrt::Dev* s; ~Back() { zrt::cur = s; } } back{saved};
+    zrt::cur = zrt::devs[gpu_of(stages() - 1, stages())];
+    return stages_.back()->logits_at(row);
+  }
   void reset() {
     zrt::Dev* const saved = zrt::cur;
     for (int r = 0; r < stages(); ++r) {

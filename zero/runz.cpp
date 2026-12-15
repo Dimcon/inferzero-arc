@@ -417,11 +417,118 @@ static void print_tp_block_bytes(TpEngine& tp, int gpus) {
   }
 }
 
+struct PplRunOpts {
+  std::string file, dump, kl_save, kl;
+  int ctx = 512, chunks = 0, score_last = 0, score_step = 0, chunk = 512;
+};
+
+template <typename EngT>
+static int run_perplexity_eval(EngT& eng, const GgufFile& gguf, const Vocab& vocab, const PplRunOpts& po) {
+  std::ifstream fin(po.file, std::ios::binary);
+  std::stringstream ss;
+  ss << fin.rdbuf();
+  const std::vector<int> all = vocab.encode(ss.str(), false);
+  const bool add_bos = gguf.get_int("tokenizer.ggml.add_bos_token", 0) != 0;
+  int nchunks = (int)(all.size() / po.ctx);
+  if (po.chunks > 0) nchunks = std::min(nchunks, po.chunks);
+  if (nchunks <= 0)
+    throw std::runtime_error("--perplexity: the text has " + std::to_string(all.size()) +
+                             " tokens, fewer than one chunk of --ppl-ctx " + std::to_string(po.ctx));
+  if (!po.dump.empty()) {
+    FILE* fo = fopen(po.dump.c_str(), "w");
+    if (!fo) throw std::runtime_error("cannot write " + po.dump);
+    for (int ch = 0; ch < nchunks; ++ch) {
+      for (int j = 0; j < po.ctx; ++j) fprintf(fo, j ? ",%d" : "%d", all[(size_t)ch * po.ctx + j]);
+      fprintf(fo, "\n");
+    }
+    fclose(fo);
+    return 0;
+  }
+  double nll = 0;
+  long count = 0;
+  constexpr int KT = 64;
+  FILE* kls = po.kl_save.empty() ? nullptr : fopen(po.kl_save.c_str(), "wb");
+  FILE* klr = po.kl.empty() ? nullptr : fopen(po.kl.c_str(), "rb");
+  if (!po.kl_save.empty() && !kls) { zlog::eprintf("--ppl-kl-save: cannot open %s\n", po.kl_save.c_str()); return 1; }
+  if (!po.kl.empty() && !klr) { zlog::eprintf("--ppl-kl: cannot open %s\n", po.kl.c_str()); return 1; }
+  double kl_sum = 0, kl_max = 0;
+  long same_top = 0;
+  std::vector<int> idx;
+  auto t0 = std::chrono::steady_clock::now();
+  for (int ch = 0; ch < nchunks; ++ch) {
+    std::vector<int> chunk_toks(all.begin() + (size_t)ch * po.ctx, all.begin() + (size_t)(ch + 1) * po.ctx);
+    if (add_bos && vocab.bos >= 0) chunk_toks[0] = vocab.bos;
+    const int* tk = chunk_toks.data();
+    eng.reset();
+    const int piece = std::max(1, po.chunk);
+    const int from = po.score_last > 0 ? std::max(1, po.ctx - 1 - po.score_last) : po.ctx / 2;
+    for (int o = 0; o < po.ctx;) {
+      const int n = o < from ? std::min(piece, from - o)
+                             : std::min(po.score_step > 0 ? po.score_step : piece, po.ctx - o);
+      eng.forward(tk + o, n);
+      for (int j = std::max(o, from); j < std::min(o + n, po.ctx - 1); ++j) {
+        const auto& lg = eng.logits_at(j - o);
+        const double mx = *std::max_element(lg.begin(), lg.end());
+        double z = 0;
+        for (float l : lg) z += std::exp((double)l - mx);
+        nll += -((double)lg[tk[j + 1]] - mx - std::log(z));
+        ++count;
+        if (kls || klr) {
+          const double lz = mx + std::log(z);
+          if (kls) {
+            idx.resize(lg.size());
+            for (size_t i = 0; i < idx.size(); ++i) idx[i] = (int)i;
+            std::partial_sort(idx.begin(), idx.begin() + KT, idx.end(), [&](int a, int b) { return lg[a] > lg[b]; });
+            for (int k = 0; k < KT; ++k) {
+              const float lp = (float)(lg[idx[k]] - lz);
+              fwrite(&idx[k], 4, 1, kls);
+              fwrite(&lp, 4, 1, kls);
+            }
+          } else {
+            int id[KT];
+            float bl[KT];
+            for (int k = 0; k < KT; ++k) {
+              if (fread(&id[k], 4, 1, klr) != 1 || fread(&bl[k], 4, 1, klr) != 1) {
+                zlog::eprintf("--ppl-kl: file too short\n");
+                fclose(klr);
+                return 1;
+              }
+            }
+            double kl = 0, pb_top = 0, pq_top = 0;
+            for (int k = 0; k < KT; ++k) {
+              const double pb = std::exp((double)bl[k]), lq = lg[id[k]] - lz;
+              kl += pb * (bl[k] - lq);
+              pb_top += pb;
+              pq_top += std::exp(lq);
+            }
+            const double tb = std::max(1e-12, 1 - pb_top), tq = std::max(1e-12, 1 - pq_top);
+            kl += tb * std::log(tb / tq);
+            kl_sum += kl;
+            kl_max = std::max(kl_max, kl);
+            same_top += (std::max_element(lg.begin(), lg.end()) - lg.begin()) == id[0];
+          }
+        }
+      }
+      o += n;
+    }
+    if (klr) printf("[%d] %.4f  KL %.5f  same top %.2f %%\n", ch + 1, std::exp(nll / count), kl_sum / count, 100.0 * same_top / count);
+    else printf("[%d] %.4f\n", ch + 1, std::exp(nll / count));
+    fflush(stdout);
+  }
+  const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  printf("perplexity: %.4f over %d chunks of %d (%ld scored tokens, %zu tokens in file) in %.1f s\n", std::exp(nll / count),
+         nchunks, po.ctx, count, all.size(), s);
+  if (klr) printf("KL vs base: mean %.5f, max %.4f, same top token %.2f %%\n", kl_sum / count, kl_max, 100.0 * same_top / count);
+  if (kls) fclose(kls);
+  if (klr) fclose(klr);
+  return 0;
+}
+
 // --gpus N --split layer: the model's layers over N GPUs (zero/mgpu/engine_pp.h): the prompt (or --bench-pp N), then
 // greedy generation, as run_tp; --tensor-split a,b,...: each GPU's share of the layers
 static int run_pp(const std::string& model, const EngineOptions& eo, int gpus, const std::vector<double>& shares,
                   const std::vector<int>& toks, int n_gen, int bench_pp, const std::string& dump_logits, bool show,
-                  bool prof = false, bool prof_gen = false, bool must_fit = false) {
+                  bool prof = false, bool prof_gen = false, bool must_fit = false, const PplRunOpts* ppl_opt = nullptr) {
   PpEngine pp(model, eo, gpus, shares);
   Engine& el = pp.last();
   Vocab vocab(el.gguf());
@@ -438,6 +545,10 @@ static int run_pp(const std::string& model, const EngineOptions& eo, int gpus, c
   auto ms_since = [](std::chrono::steady_clock::time_point t) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
   };
+  if (ppl_opt && !ppl_opt->file.empty()) {
+    for (int s = 0; s < pp.stages(); ++s) pp.stage(s).keep_rows = true;
+    return run_perplexity_eval(pp, el.gguf(), vocab, *ppl_opt);
+  }
   std::vector<int> prompt = toks;
   if (bench_pp > 0) {
     prompt.resize(bench_pp);
@@ -664,7 +775,7 @@ static int run_tp_spill_scan(const std::string& model, const EngineOptions& eo, 
 
 static int run_tp(const std::string& model, const EngineOptions& eo, int gpus, const std::vector<int>& toks, int n_gen,
                   int bench_pp, const std::string& dump_logits, bool show, const std::string& kl_ref, int bench_batch,
-                  bool prof = false, bool prof_gen = false, bool must_fit = false) {
+                  bool prof = false, bool prof_gen = false, bool must_fit = false, const PplRunOpts* ppl_opt = nullptr) {
   TpEngine tp(model, eo, gpus);
   Engine& e0 = tp.shard(0);
   Vocab vocab(e0.gguf());
@@ -689,6 +800,10 @@ static int run_tp(const std::string& model, const EngineOptions& eo, int gpus, c
     for (int r = 0; r < gpus; ++r) b += tp.shard(r).rd_bytes;
     return b;
   };
+  if (ppl_opt && !ppl_opt->file.empty()) {
+    for (int r = 0; r < gpus; ++r) tp.shard(r).keep_rows = true;
+    return run_perplexity_eval(tp, e0.gguf(), vocab, *ppl_opt);
+  }
   std::vector<int> prompt = toks;
   if (bench_pp > 0) {
     prompt.resize(bench_pp);
@@ -1404,14 +1519,15 @@ static int run_main(int argc, char** argv) {
     return 0;
   }
   warn_gpu_neighbours();
+  PplRunOpts ppl_opt{ppl_file, ppl_dump, ppl_kl_save, ppl_kl, ppl_ctx, ppl_chunks, ppl_score_last, ppl_score_step, chunk};
   if (gpus > 1 && split_mode == "layer") {
     if (eo.mtp) { zlog::eprintf("--split layer: no --mtp yet (drafting over the stages: QUEUE)\n"); return 1; }
     return run_pp(model, eo, gpus, split_shares, toks, n_gen, bench_pp, dump_logits, show, prof || prof_gen, prof_gen,
-                  must_fit);
+                  must_fit, &ppl_opt);
   }
   if (gpus > 1) {
     if (bench_batch > 1) eo.slots = std::min(bench_batch, Engine::kMaxSlots);  // (a split model's slots: made at load)
-    return run_tp(model, eo, gpus, toks, n_gen, bench_pp, dump_logits, show, kl_ref, bench_batch, prof || prof_gen, prof_gen, must_fit);
+    return run_tp(model, eo, gpus, toks, n_gen, bench_pp, dump_logits, show, kl_ref, bench_batch, prof || prof_gen, prof_gen, must_fit, &ppl_opt);
   }
   // (--bench-batch on one GPU: the engine sized for its slots at load, as the split model's above, so forward_batch's
   //  rows are not capped at 1 + drafts; add_slots below then finds them made. hibagus, #48, 2026-11-22)
