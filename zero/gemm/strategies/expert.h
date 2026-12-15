@@ -12,6 +12,33 @@
 // layer_moe. Each GPU kind's defaults are its entry's (zero/gemm/kind_defaults.h: rows a sub-group, moe_gemm's column
 // groups and register file); a switch set by hand still wins, as before.
 
+// Spec 0003 Track A toggles (zero weight error, zero extra disk; default ON on BMG-G21 via ARC_MOE_XMX_OPT=1, each
+// sub-feature independently toggleable for A/B attribution):
+static bool moe_xmx_opt_base() {
+  static const int e = getenv("ARC_MOE_XMX_OPT") ? (atoi(getenv("ARC_MOE_XMX_OPT")) != 0 ? 1 : 0) : -1;
+  return e >= 0 ? e == 1 : zrt::bmg_g21();
+}
+static bool moe_msum_on() {
+  static const int e = getenv("ARC_MOE_MSUM") ? (atoi(getenv("ARC_MOE_MSUM")) != 0 ? 1 : 0) : -1;
+  return e >= 0 ? e == 1 : moe_xmx_opt_base();
+}
+static bool moe_rg_slm_kq_on() {
+  static const int e = getenv("ARC_MOE_RG_SLM_KQ") ? (atoi(getenv("ARC_MOE_RG_SLM_KQ")) != 0 ? 1 : 0) : -1;
+  return e >= 0 ? e == 1 : moe_xmx_opt_base();
+}
+static bool moe_q2a_kq_on() {
+  static const int e = getenv("ARC_MOE_Q2A_KQ") ? (atoi(getenv("ARC_MOE_Q2A_KQ")) != 0 ? 1 : 0) : -1;
+  return e >= 0 ? e == 1 : moe_xmx_opt_base();
+}
+static bool moe_q6k_xmx_on() {
+  static const int e = getenv("ARC_MOE_Q6K_XMX") ? (atoi(getenv("ARC_MOE_Q6K_XMX")) != 0 ? 1 : 0) : -1;
+  return e >= 0 ? e == 1 : moe_xmx_opt_base();
+}
+static bool moe_t1_kq_on() {
+  static const int e = getenv("ARC_MOE_T1_KQ") ? (atoi(getenv("ARC_MOE_T1_KQ")) != 0 ? 1 : 0) : -1;
+  return e >= 0 ? e == 1 : moe_xmx_opt_base();
+}
+
 // Whether precise mode's one-token tile of an expert type (moe_gateup_q / moe_down_q -DQ2F -DTM=1, their kind's rows)
 // spills nothing at 128 registers on this GPU kind: ocloc 26.40, 2026-12-08, with and without -DXCACHE and with -DHLD,
 // 0 scratch messages for these types; the others spilled (gate / up Q2_K / Q3_K / Q4_K / Q5_K / IQ3_S 3-41 on
@@ -21,8 +48,8 @@ bool q2f_t1_fits128(uint32_t t, bool down) const {
   const auto in = [t](std::initializer_list<uint32_t> l) { for (uint32_t u : l) if (u == t) return true; return false; };
   switch (gemm_kind()) {
     case gemm::Kind::Xe2LPG: case gemm::Kind::Xe3LPG: case gemm::Kind::Xe2HPG:
-      return in({GGML_Q4_0, GGML_Q8_0, GGML_Q2_K, GGML_Q3_K, GGML_Q4_K, GGML_Q5_K, GGML_Q6_K, GGML_IQ2_XXS, GGML_IQ3_XXS,
-                 GGML_IQ4_NL, GGML_IQ3_S, GGML_IQ4_XS});
+      return in({GGML_Q4_0, GGML_Q5_0, GGML_Q6_0, GGML_Q8_0, GGML_Q2_K, GGML_Q3_K, GGML_Q4_K, GGML_Q5_K, GGML_Q6_K,
+                 GGML_IQ2_XXS, GGML_IQ3_XXS, GGML_IQ4_NL, GGML_IQ3_S, GGML_IQ4_XS});
     case gemm::Kind::XeLPGPlus: case gemm::Kind::XeHPG:
       return down ? in({GGML_Q4_0, GGML_Q2_K, GGML_IQ2_XXS, GGML_IQ4_NL, GGML_IQ4_XS})
                   : in({GGML_Q4_0, GGML_Q8_0, GGML_Q6_K, GGML_IQ2_XXS, GGML_IQ3_XXS, GGML_IQ4_NL, GGML_IQ4_XS});
@@ -500,10 +527,12 @@ void mm_expert_small_gu(const Layer& L, const gemm::ExpertParams& x, int T, int 
   //  rows, two work-group barriers a step: bit-identical but gate / up 6.2 -> 9.6 s of a Flash Next 4K prompt)
   const std::string hld = (Fp != F ? " -DHLD=" + std::to_string(Fp) : std::string()) + (hp.gemma ? " -DMOE_GELU" : "") +
                           (ink ? ink_situ_defs() : std::string());
+  const bool t1_kq = tm == 1 && moe_t1_kq_on() && (L.ex_type[0] == GGML_Q4_K || L.ex_type[0] == GGML_Q5_K);
   const std::string gopts = std::string(x.gu_grf256 ? kGrf256 : "") + "-DMOE_Q -DQT=" + std::to_string(L.ex_type[0]) +
                             " -DGROWS=" + std::to_string(grows) + " -DTM=" + std::to_string(tm) +
                             (x.gu_rl > 1 ? " -DGU_RL=" + std::to_string(x.gu_rl) : std::string()) + expert_xdefs(x) + hld +
-                            expert_q2f_defs(x) + (x.asct ? " -DASCT" : "") + ds_swi_defs() + expert_nv_defs(x, L.ex_type[0]);
+                            expert_q2f_defs(x) + (x.asct ? " -DASCT" : "") + ds_swi_defs() + expert_nv_defs(x, L.ex_type[0]) +
+                            (t1_kq ? " -DMOE_VB_KQ" : "");
   // (the first tile build's options with ARC_GEMM_PLAN=1 only: -DGU_TWO in them)
   static const bool plan_on = getenv("ARC_GEMM_PLAN") && atoi(getenv("ARC_GEMM_PLAN")) != 0;
   static bool gopts_said = false;
@@ -549,12 +578,13 @@ void mm_expert_small_gu(const Layer& L, const gemm::ExpertParams& x, int T, int 
 void mm_expert_small_dn(const Layer& L, const gemm::ExpertParams& x, int T, cl_mem tiles, cl_mem xtab) {
   const int E = hp.n_embd, F = hp.n_ff_exp, Fp = hp.n_ff_exp_pad, NU = hp.n_expert_used, tm = x.tm;
   const int grows = x.dn_rows;
+  const bool t1_kq = tm == 1 && moe_t1_kq_on() && (L.ex_type[2] == GGML_Q4_K || L.ex_type[2] == GGML_Q5_K);
   cl_kernel k = kernel("decode", std::string(x.dn_grf256 ? kGrf256 : "") + "-DMOE_Q -DQT=" + std::to_string(L.ex_type[2]) +
                                      " -DGROWS=" + std::to_string(grows) + " -DTM=" + std::to_string(tm) +
                                      (x.dn_rl > 1 ? " -DDN_RL=" + std::to_string(x.dn_rl) : std::string()) + expert_xdefs(x) +
                                      (Fp != F ? " -DFV=" + std::to_string(F) : std::string()) + expert_q2f_defs(x) +
                                      expert_nv_defs(x, L.ex_type[2]) +
-                                     (x.dn_qin ? " -DDN_QIN" : ""),
+                                     (x.dn_qin ? " -DDN_QIN" : "") + (t1_kq ? " -DMOE_VB_KQ" : ""),
                        "moe_down_q");
   int NN = E, K = Fp, S = slots_;
   cl_mem hin = x.dn_qin ? mh_ : mhq_;  // (-DDN_QIN: the f32 h, quantized in the kernel; mhsc_ then unread)
@@ -740,7 +770,7 @@ void moe_rg(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
     const bool fold_env = fold_sw >= 0 ? fold_sw == 1 : gemm_defaults().moe_rg_fold;
     const bool q2two = q2_ && q2mm_;
     const bool kq = L.ex_type[i] == GGML_Q4_K || L.ex_type[i] == GGML_Q5_K;
-    const bool fold = q2two && fold_env && !(cl_.sg8 && !xdefs.empty()) && !kq;
+    const bool fold = q2two && fold_env && !(cl_.sg8 && !xdefs.empty()) && (!kq || (!cl_.sg8 && moe_q2a_kq_on()));
     const bool fold_mul = fold && i == 1 && !hp.gemma && !hp.inkling;
     const std::string fold_defs =
         fold ? " -DRG_Q2A=" + std::to_string(i == 2 ? q2m_hq_ : q2_aq_) +
@@ -760,14 +790,28 @@ void moe_rg(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
     // (ARC_MOE_RG_TM: the XMX form in tiles of x.rg_tm slots, over moe_scan's second list; the DP4a form, the first-use
     //  check's reference, keeps the 16-slot tiles: the same slots, each with the same steps, so the same bytes)
     const bool tm2 = x.rg_tm != 16;
-    const bool rgx128 = rg_grf_e == 128 || (rg_grf_e != 256 && zrt::bmg_g21() && !fold && !tm2 && !ink_up);
+    // (Spec 0003 Track A: ocloc 26.40 bmg-g21 verified 0 spills at 128 GRF for unfolded Q4_K/Q5_K and folded Q4_K with
+    //  SLM+ABSUM; folded Q5_K (5 spills at 128) and Q6_K XMX (183/354 spills at 128) take 256 GRF with 0 spills)
+    const bool use_slm_kq = (kq || L.ex_type[i] == GGML_Q4_0) && !cl_.sg8 && moe_rg_slm_kq_on();
+    const bool use_absum = kq && !cl_.sg8 && moe_msum_on() && (i == 2 ? msum_ != nullptr : absum_ != nullptr);
+    const int Fp = hp.n_ff_exp_pad;
+    const std::string x_extra =
+        (use_slm_kq ? std::string(" -DRG_SLM_KQ") : std::string()) +
+        (use_absum ? " -DRG_ABSUM=" + std::to_string(i == 2 ? 2 : 1) +
+                         (fold ? " -DRG_Q2B=" + std::to_string(i == 2 ? (size_t)slots_ * (Fp / 16) : q2_ab_ / 2)
+                               : std::string())
+                   : std::string());
+    // (Spec 0003 Track A/B: ocloc 26.40 bmg-g21 verified 0 spills at 128 GRF for unfolded Q4_K/Q5_K, folded Q4_K with
+    //  SLM+ABSUM, and folded/unfolded Q4_0 / Q5_0 / Q6_0; folded Q5_K and Q6_K XMX take 256 GRF with 0 spills)
+    const bool per32_128 = L.ex_type[i] == GGML_Q6_0 || L.ex_type[i] == GGML_Q5_0 || L.ex_type[i] == GGML_Q4_0;
+    const bool rgx_fits128 = L.ex_type[i] != GGML_Q6_K && (!fold || (L.ex_type[i] == GGML_Q4_K && use_absum) || per32_128);
+    const bool rgx128 = rg_grf_e == 128 || (rg_grf_e != 256 && zrt::bmg_g21() && rgx_fits128 && !tm2 && !ink_up);
     cl_kernel kx = xdefs.empty()
                      ? nullptr
-                     : rgx_kernel(rgx_key(L, i), (rgx128 ? rg_defs : rg_opts) + xdefs +
+                     : rgx_kernel(rgx_key(L, i), (rgx128 ? rg_defs : rg_opts) + xdefs + x_extra +
                                                      (tm2 ? " -DRG_TM=" + std::to_string(x.rg_tm) : std::string()));
     const bool x_check = kx && rgx_state_[rgx_key(L, i)] == 0;
     // (Flash Next: h rows of Fp = 768 for F = 640 values; the down projection's rows padded to Fp with zeros)
-    const int Fp = hp.n_ff_exp_pad;
     int N = i == 2 ? E : F, K = i == 2 ? Fp : E, M = i == 2 ? slots_ : Mp, ldc = i == 2 ? E : Fp,
         acc = i == 1 ? 2 : 0, ne = NE,
         um = i == 2 ? 0 : 1, us = i == 2 ? 1 : 0;
@@ -778,6 +822,9 @@ void moe_rg(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
     for (int ps = 0; ps < passes; ++ps) {
       cl_mem a = i == 2 ? (ps ? from(mhq_, q2m_hq_) : mhq_) : (ps ? from(aq_, q2_aq_) : aq_);
       cl_mem as = i == 2 ? (ps ? from(mhsc_, q2m_sc_) : mhsc_) : (ps ? from(asc_, q2_sc_) : asc_);
+      cl_mem ab = use_absum ? (i == 2 ? (ps ? from(msum_, (size_t)slots_ * (Fp / 16) * 2) : msum_)
+                                      : (ps ? from(absum_, q2_ab_) : absum_))
+                            : nullptr;
       cl_mem c = i == 2 ? my_ : (q2two && i == 1 && !fold_mul ? mh2_ : mh_);
       int ac = fold_mul ? 2 : q2two ? ps : acc;
       // (ARC_MOE_RG_XEMU, the DPAS emulated: a launch per 16 experts, tstart from the group's first entry, so a test's
@@ -796,7 +843,8 @@ void moe_rg(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
                      kv, xc_->xtab[L.il], xoff(L, i));
           else
             set_args(kk, 0, L.ex_q[i], N, K, tabs_, a, as, cc, M, ldc, ac, tl, ts, ng, stok_, um, swt_, us, kv);
-          if (ink_up) set_last_arg(kk, ink_esc_gu(L.il));  // (-DMOE_SITU: the last argument, 18 / 20)
+          if (use_absum && kk == kx) set_args(kk, xc_ ? 20 : 18, ab);
+          if (ink_up) set_last_arg(kk, ink_esc_gu(L.il));  // (-DMOE_SITU: the last argument)
           size_t gws[2] = {(size_t)N, ny}, lws[2] = {16, 1};
           // (--prof: this launch's experts from the chunk's counts, in its own tiles; both passes where folded; on XMX
           //  when it is the XMX form)

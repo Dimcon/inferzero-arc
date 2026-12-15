@@ -197,14 +197,17 @@
     cl_mem xtab_l = xc_ ? xc_->xtab[L.il] : nullptr;
     auto quant_h = [&] {
       if (ex.dn_qin) return;  // (one token: moe_down_q quantizes h itself, -DDN_QIN, zero/gemm/strategies/expert.h)
-      // (ex.q2dn: the per-16 sums too, msum_, the residual's slots_ x Fp / 16 shorts on, for the down's min term)
+      // (ex.q2dn or Spec 0003 ARC_MOE_MSUM: the per-16 sums too, msum_, the residual's slots_ x Fp / 16 shorts on,
+      //  for the down's min term without s0/s1 DPAS)
+      const bool need_msum = ex.q2dn || (ex.rg_down && !cl_.sg8 && moe_msum_on() && msum_ &&
+                                         (L.ex_type[2] == GGML_Q4_K || L.ex_type[2] == GGML_Q5_K));
       cl_kernel k = kernel("moe", defs + (q2_ && q2mm_ ? " -DQ2M=" + std::to_string(q2m_hq_) + " -DQ2MS=" + std::to_string(q2m_sc_ / 4)
                                              : std::string()) +
-                                      (ex.q2dn ? " -DMSUM=" + std::to_string((size_t)slots_ * (Fp / 16)) : std::string()),
+                                      (need_msum ? " -DMSUM=" + std::to_string((size_t)slots_ * (Fp / 16)) : std::string()),
                        "moe_quant");
       int FF = Fp;
       set_args(k, 0, mh_, FF, slots_, mhq_, mhsc_);
-      if (ex.q2dn) set_args(k, 5, msum_);
+      if (need_msum) set_args(k, 5, msum_);
       size_t gws[2] = {(size_t)16 * Fp / 256, (size_t)n}, lws[2] = {16, 1};
       run("moe_quant", k, 2, gws, lws);
     };

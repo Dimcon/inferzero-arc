@@ -369,12 +369,22 @@ struct ExpertStore {
   //  records, the rows dequantized and requantized as they are written; set by the engine before open_or_build. Its
   //  recipe joins the file's fingerprint only when set, so every other model's expert file keeps its name and bytes)
   bool float_to_q8 = false;
+  // Spec 0003 REQ-2 (Track B): optional versioned sidecar repacking of routed K-quant experts into XMX-native
+  // single-pass per-32 symmetric layouts (Q6_K -> Q6_0 208B, Q5_K -> Q5_0 176B, Q4_K -> Q4_0 144B). Always isolated
+  // from the default .experts file via fp_extra; source GGUF is never modified.
+  bool repack_q4k = false, repack_q5k = false, repack_q6k = false;
   // (2026-12-04: a layout other than the model file's default, in the fingerprint when set, so that it gets a file of
   //  its own instead of rewriting the default's: Qwen4 with its MTP head from another file, whose layer is then not in
   //  the expert file. Empty for every other model: their files keep their names)
   std::string fp_extra;
   static bool is_float_type(uint32_t t) { return t == GGML_BF16 || t == GGML_F16 || t == GGML_F32; }
-  uint32_t rec_type(uint32_t t) const { return float_to_q8 && is_float_type(t) ? (uint32_t)GGML_Q8_0 : t; }
+  uint32_t rec_type(uint32_t t) const {
+    if (float_to_q8 && is_float_type(t)) return (uint32_t)GGML_Q8_0;
+    if (repack_q6k && t == GGML_Q6_K) return (uint32_t)GGML_Q6_0;
+    if (repack_q5k && t == GGML_Q5_K) return (uint32_t)GGML_Q5_0;
+    if (repack_q4k && t == GGML_Q4_K) return (uint32_t)GGML_Q4_0;
+    return t;
+  }
   void open_or_build(const GgufFile& f, const std::string& gguf_path, const std::vector<std::string>& prefixes, int n_exp,
                      const std::string& fixed_path = "") {
     n_expert = n_exp;
@@ -1079,7 +1089,7 @@ struct ExpertStore {
           for (int i = 0; i < 3; ++i) {
             const uint32_t ty = L.type[i];
             const size_t sbb = gguf_sb_bytes(ty), bp = raw_padded_sb_bytes(ty);
-            if (t[i]->type != ty) {  // (float_to_q8: a float source written as Q8_0 rows, row by row)
+            if (t[i]->type != ty) {  // (float_to_q8 or Spec 0003 sidecar repack: dequant + requant row by row)
               const int K = (int)t[i]->dims[0], rows = (int)m[i].rows;
               const size_t row1 = (size_t)(e0 + j) * m[i].per + m[i].row0 - lo_row[i];
               // (a row of K values is K / blk x bytes in the source; K not a multiple of 256 (the tiny file's FFN 128) padded
@@ -1092,7 +1102,11 @@ struct ExpertStore {
               std::vector<uint8_t> q;
               for (int r = 0; r < rows; ++r) {
                 dequant_row(t[i]->type, base[i] + (row1 + r) * srow, K, fr.data());
-                q = quantize_rows_q8_0(fr.data(), 1, Kp);
+                if (ty == GGML_Q8_0) q = quantize_rows_q8_0(fr.data(), 1, Kp);
+                else if (ty == GGML_Q6_0) q = quantize_rows_q6_0(fr.data(), 1, Kp);
+                else if (ty == GGML_Q5_0) q = quantize_rows_q5_0(fr.data(), 1, Kp);
+                else if (ty == GGML_Q4_0) q = quantize_rows_q4_0(fr.data(), 1, Kp);
+                else throw std::runtime_error("ExpertStore: unsupported repack target type " + std::string(ggml_type_name(ty)));
                 for (int sb = 0; sb < nsr; ++sb) gpu_raw_sb(ty, q.data() + (size_t)sb * sbb, dst + ((size_t)r * nsr + sb) * bp);
               }
               dst += L.part[i];
