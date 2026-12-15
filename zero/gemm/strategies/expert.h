@@ -12,11 +12,13 @@
 // layer_moe. Each GPU kind's defaults are its entry's (zero/gemm/kind_defaults.h: rows a sub-group, moe_gemm's column
 // groups and register file); a switch set by hand still wins, as before.
 
-// Spec 0003 Track A toggles (zero weight error, zero extra disk; default ON on BMG-G21 via ARC_MOE_XMX_OPT=1, each
-// sub-feature independently toggleable for A/B attribution):
+// Spec 0003 Track A toggles (zero weight error, zero extra disk):
+// - ARC_MOE_T1_KQ=1 (default ON on BMG-G21: +3.9% decode med_step in exp-006, KL 0.00482 PASS).
+// - ARC_MOE_MSUM / ARC_MOE_RG_SLM_KQ / ARC_MOE_Q2A_KQ / ARC_MOE_Q6K_XMX default OFF (regressed prefill in
+//   exp-001..005,012; opt-in via individual env vars or ARC_MOE_XMX_OPT=1).
 static bool moe_xmx_opt_base() {
   static const int e = getenv("ARC_MOE_XMX_OPT") ? (atoi(getenv("ARC_MOE_XMX_OPT")) != 0 ? 1 : 0) : -1;
-  return e >= 0 ? e == 1 : zrt::bmg_g21();
+  return e == 1;
 }
 static bool moe_msum_on() {
   static const int e = getenv("ARC_MOE_MSUM") ? (atoi(getenv("ARC_MOE_MSUM")) != 0 ? 1 : 0) : -1;
@@ -36,7 +38,8 @@ static bool moe_q6k_xmx_on() {
 }
 static bool moe_t1_kq_on() {
   static const int e = getenv("ARC_MOE_T1_KQ") ? (atoi(getenv("ARC_MOE_T1_KQ")) != 0 ? 1 : 0) : -1;
-  return e >= 0 ? e == 1 : moe_xmx_opt_base();
+  static const int m = getenv("ARC_MOE_XMX_OPT") ? (atoi(getenv("ARC_MOE_XMX_OPT")) != 0 ? 1 : 0) : -1;
+  return e >= 0 ? e == 1 : (m >= 0 ? m == 1 : zrt::bmg_g21());
 }
 
 // Whether precise mode's one-token tile of an expert type (moe_gateup_q / moe_down_q -DQ2F -DTM=1, their kind's rows)
@@ -48,8 +51,8 @@ bool q2f_t1_fits128(uint32_t t, bool down) const {
   const auto in = [t](std::initializer_list<uint32_t> l) { for (uint32_t u : l) if (u == t) return true; return false; };
   switch (gemm_kind()) {
     case gemm::Kind::Xe2LPG: case gemm::Kind::Xe3LPG: case gemm::Kind::Xe2HPG:
-      return in({GGML_Q4_0, GGML_Q5_0, GGML_Q6_0, GGML_Q8_0, GGML_Q2_K, GGML_Q3_K, GGML_Q4_K, GGML_Q5_K, GGML_Q6_K,
-                 GGML_IQ2_XXS, GGML_IQ3_XXS, GGML_IQ4_NL, GGML_IQ3_S, GGML_IQ4_XS});
+      return in({GGML_Q4_0, GGML_Q5_0, GGML_Q5_0X, GGML_Q6_0, GGML_Q8_0, GGML_Q2_K, GGML_Q3_K, GGML_Q4_K, GGML_Q5_K,
+                 GGML_Q6_K, GGML_IQ2_XXS, GGML_IQ3_XXS, GGML_IQ4_NL, GGML_IQ3_S, GGML_IQ4_XS});
     case gemm::Kind::XeLPGPlus: case gemm::Kind::XeHPG:
       return down ? in({GGML_Q4_0, GGML_Q2_K, GGML_IQ2_XXS, GGML_IQ4_NL, GGML_IQ4_XS})
                   : in({GGML_Q4_0, GGML_Q8_0, GGML_Q6_K, GGML_IQ2_XXS, GGML_IQ3_XXS, GGML_IQ4_NL, GGML_IQ4_XS});
@@ -792,7 +795,8 @@ void moe_rg(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
     const bool tm2 = x.rg_tm != 16;
     // (Spec 0003 Track A: ocloc 26.40 bmg-g21 verified 0 spills at 128 GRF for unfolded Q4_K/Q5_K and folded Q4_K with
     //  SLM+ABSUM; folded Q5_K (5 spills at 128) and Q6_K XMX (183/354 spills at 128) take 256 GRF with 0 spills)
-    const bool use_slm_kq = (kq || L.ex_type[i] == GGML_Q4_0) && !cl_.sg8 && moe_rg_slm_kq_on();
+    const bool use_slm_kq = (kq || L.ex_type[i] == GGML_Q4_0 || L.ex_type[i] == GGML_Q5_0X || L.ex_type[i] == GGML_Q6_0) &&
+                            !cl_.sg8 && moe_rg_slm_kq_on();
     const bool use_absum = kq && !cl_.sg8 && moe_msum_on() && (i == 2 ? msum_ != nullptr : absum_ != nullptr);
     const int Fp = hp.n_ff_exp_pad;
     const std::string x_extra =
@@ -802,8 +806,9 @@ void moe_rg(Layer& L, int part, int Mp, const gemm::ExpertParams& x) {
                                : std::string())
                    : std::string());
     // (Spec 0003 Track A/B: ocloc 26.40 bmg-g21 verified 0 spills at 128 GRF for unfolded Q4_K/Q5_K, folded Q4_K with
-    //  SLM+ABSUM, and folded/unfolded Q4_0 / Q5_0 / Q6_0; folded Q5_K and Q6_K XMX take 256 GRF with 0 spills)
-    const bool per32_128 = L.ex_type[i] == GGML_Q6_0 || L.ex_type[i] == GGML_Q5_0 || L.ex_type[i] == GGML_Q4_0;
+    //  SLM+ABSUM, and folded/unfolded Q4_0 / Q5_0 / Q5_0X / Q6_0; folded Q5_K and Q6_K XMX take 256 GRF with 0 spills)
+    const bool per32_128 = L.ex_type[i] == GGML_Q6_0 || L.ex_type[i] == GGML_Q5_0X || L.ex_type[i] == GGML_Q5_0 ||
+                           L.ex_type[i] == GGML_Q4_0;
     const bool rgx_fits128 = L.ex_type[i] != GGML_Q6_K && (!fold || (L.ex_type[i] == GGML_Q4_K && use_absum) || per32_128);
     const bool rgx128 = rg_grf_e == 128 || (rg_grf_e != 256 && zrt::bmg_g21() && rgx_fits128 && !tm2 && !ink_up);
     cl_kernel kx = xdefs.empty()

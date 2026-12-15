@@ -830,9 +830,9 @@ __kernel void moe_down_q(__global const uchar* rd, int N, int K, __global const 
 // whole superblock into registers first: that copy (36 / 68 words per lane) made moe_rg spill 2.6 KB per thread on
 // Gemma 4's Q4_0 experts. The same bytes and the same weights: bit-identical. -DRG_COPY: the copy, for A/B)
 // (IQ4_XS in the 32 / 64-slot tiles too: its superblock copy (34 words a lane) beside 32 / 64 slots' sums spilled)
-// (-DRG_SLM_KQ, Spec 0003 Track A/B: Q4_K / Q5_K / Q4_0 on 16-lane XMX use coalesced lsbu[16][BBP/4] SLM staging
-//  instead of strided uncoalesced global vblock loads)
-#if ((QT == Q4_0 && !defined(RG_SLM_KQ)) || QT == Q8_0 || (RG_MIN && !defined(RG_SLM_KQ)) || (RG_TK > 1 && QT == IQ4_XS)) && !defined(RG_COPY)
+// (-DRG_SLM_KQ, Spec 0003: opt-in coalesced lsbu[16][BBP/4] SLM staging; default OFF on bmg-g21 where direct vblock
+//  RG_VB=1 outperformed SLM staging by +15.8% in exp-001 and gave Q4_0 -142ms in exp-015; Q5_0X & Q6_0 also take RG_VB)
+#if (((QT == Q4_0 || QT == Q5_0X || QT == Q6_0) && !defined(RG_SLM_KQ)) || QT == Q8_0 || (RG_MIN && !defined(RG_SLM_KQ)) || (RG_TK > 1 && QT == IQ4_XS)) && !defined(RG_COPY)
 #define RG_VB 1
 #endif
 #ifdef XCACHE

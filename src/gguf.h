@@ -31,6 +31,9 @@ enum GgmlType : uint32_t {
   // Spec 0003 Track B: internal sidecar format for XMX-native 1-DPAS repacked Q6_K experts: blocks of 32, 26 bytes
   // (f16 scale + 16B low nibbles + 8B SWAR high 2 bits; GPU raw form 208 bytes/superblock: 16B scales | 128B ql | 64B qh)
   GGML_Q6_0 = 44,
+  // Spec 0003 Track B: internal sidecar format for XMX-native 1-DPAS repacked Q5_K experts: blocks of 32, 22 bytes
+  // (f16 scale + 16B low nibbles + 4B SWAR high bit; GPU raw form 176 bytes/superblock: 16B scales | 128B ql | 32B qh)
+  GGML_Q5_0X = 45,
 };
 
 // The message for an AutoRound package (Intel's INT4 experts imported by setup -Models flash-ar4): support removed
@@ -53,7 +56,7 @@ inline const char* ggml_type_name(uint32_t t) {
     case GGML_IQ2_XXS: return "IQ2_XXS"; case GGML_IQ2_XS: return "IQ2_XS"; case GGML_IQ3_XXS: return "IQ3_XXS";
     case GGML_IQ1_S: return "IQ1_S"; case GGML_IQ3_S: return "IQ3_S"; case GGML_IQ2_S: return "IQ2_S"; case GGML_IQ1_M: return "IQ1_M";
     case GGML_MXFP4: return "MXFP4"; case GGML_MXFP8: return "MXFP8"; case GGML_Q2_0: return "Q2_0";
-    case GGML_NVFP4: return "NVFP4"; case GGML_Q6_0: return "Q6_0";
+    case GGML_NVFP4: return "NVFP4"; case GGML_Q6_0: return "Q6_0"; case GGML_Q5_0X: return "Q5_0X";
     case GGML_Q8_1: return "Q8_1"; case GGML_Q8_K: return "Q8_K"; case GGML_TQ1_0: return "TQ1_0"; case GGML_TQ2_0: return "TQ2_0";
     default: return "?";
   }
@@ -90,6 +93,7 @@ inline void ggml_block_info(uint32_t t, int& blk, int& bytes) {
     case GGML_MXFP8: blk = 32; bytes = 33; return;
     case GGML_Q2_0: blk = 64; bytes = 18; return;
     case GGML_Q6_0: blk = 32; bytes = 26; return;
+    case GGML_Q5_0X: blk = 32; bytes = 22; return;
     // (known so a file holding them opens; Q8_1 decodes on the CPU at load, Q8_K / TQ1_0 / TQ2_0 are named in the error
     //  when a weight of theirs is used: QUEUE Q2 / Q4, 2026-11-21)
     case GGML_Q8_1: blk = 32; bytes = 36; return;
