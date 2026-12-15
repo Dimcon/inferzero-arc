@@ -560,6 +560,66 @@ inline std::vector<uint8_t> quantize_rows_q6_0(const float* src, int N, int K) {
   return out;
 }
 
+// rows of K floats to Q5_0X blocks (22 bytes per 32 values: f16 scale, 16B low nibbles [0..15 lo, 16..31 hi], 4B
+// SWAR word-parallel high bit qh where element 4k+b's bit 4 sits at bit 8*b + k and element 16+4k+b's bit 4 sits at
+// bit 8*b + 4 + k); value = d * (u - 16). Per-block scale picks lower-MSE of signed-amax and 2-step LS refinement.
+inline std::vector<uint8_t> quantize_rows_q5_0x(const float* src, int N, int K) {
+  std::vector<uint8_t> out((size_t)N * (K / 32) * 22);
+  for (size_t b = 0; b < (size_t)N * (K / 32); ++b) {
+    const float* v = src + b * 32;
+    float amax = 0.0f, mx = 0.0f;
+    for (int i = 0; i < 32; ++i)
+      if (std::fabs(v[i]) > amax) amax = std::fabs(v[i]), mx = v[i];
+    auto eval = [&](float d_in, uint16_t& dh_out, int q_out[32]) -> float {
+      dh_out = f32_to_fp16(d_in);
+      const float d = fp16_to_f32(dh_out);
+      const float inv = d != 0.0f ? 1.0f / d : 0.0f;
+      float err = 0.0f;
+      for (int i = 0; i < 32; ++i) {
+        int qi = std::clamp((int)std::lrintf(v[i] * inv), -16, 15);
+        q_out[i] = qi;
+        const float diff = v[i] - d * (float)qi;
+        err += diff * diff;
+      }
+      return err;
+    };
+    uint16_t best_dh = 0, cand_dh = 0;
+    int best_q[32] = {}, cand_q[32] = {};
+    float best_err = eval(mx / -16.0f, best_dh, best_q);
+    if (amax > 0.0f) {
+      float d2 = amax / 15.5f;
+      for (int it = 0; it < 2; ++it) {
+        const float inv = d2 != 0.0f ? 1.0f / d2 : 0.0f;
+        float num = 0.0f, den = 0.0f;
+        for (int i = 0; i < 32; ++i) {
+          const int qi = std::clamp((int)std::lrintf(v[i] * inv), -16, 15);
+          num += v[i] * (float)qi;
+          den += (float)(qi * qi);
+        }
+        d2 = den > 0.0f ? num / den : 0.0f;
+      }
+      const float err2 = eval(d2, cand_dh, cand_q);
+      if (err2 < best_err) {
+        best_dh = cand_dh;
+        memcpy(best_q, cand_q, sizeof best_q);
+      }
+    }
+    uint8_t* blk = out.data() + b * 22;
+    memcpy(blk, &best_dh, 2);
+    uint32_t qh = 0;
+    for (int i = 0; i < 16; ++i) {
+      const uint32_t u0 = (uint32_t)(best_q[i] + 16);
+      const uint32_t u1 = (uint32_t)(best_q[16 + i] + 16);
+      blk[2 + i] = (uint8_t)((u0 & 0xFu) | ((u1 & 0xFu) << 4));
+      const int k = i / 4, bi = i % 4;
+      qh |= ((u0 >> 4) & 1u) << (8 * bi + k);
+      qh |= ((u1 >> 4) & 1u) << (8 * bi + 4 + k);
+    }
+    memcpy(blk + 18, &qh, 4);
+  }
+  return out;
+}
+
 // Q3_K superblock (hmask[32], qs[64], 12 bytes of 6-bit scales, f16 d) to 256 floats, as llama.cpp.
 inline void dequant_q3_k(const uint8_t* p, float* y) {
   const uint8_t *hm = p, *q = p + 32;
@@ -806,6 +866,21 @@ inline void dequant_row(uint32_t type, const uint8_t* row, int K, float* out) {
     }
     return;
   }
+  if (type == GGML_Q5_0X) {  // blocks of 32: f16 scale, 16B low nibbles, 4B SWAR high bit; value (u - 16) * d
+    for (int b = 0; b < K / 32; ++b) {
+      const uint8_t* p = row + (size_t)b * 22;
+      const float d = fp16_to_f32(rd16(p));
+      const uint32_t qh = rd32(p + 18);
+      for (int i = 0; i < 16; ++i) {
+        const int k = i / 4, bi = i % 4;
+        const int u0 = (int)(p[2 + i] & 0xFu) | (int)(((qh >> (8 * bi + k)) & 1u) << 4);
+        const int u1 = (int)(p[2 + i] >> 4) | (int)(((qh >> (8 * bi + 4 + k)) & 1u) << 4);
+        out[b * 32 + i] = d * (float)(u0 - 16);
+        out[b * 32 + 16 + i] = d * (float)(u1 - 16);
+      }
+    }
+    return;
+  }
   DecodedSB o;
   for (int s = 0; s < K / 256; ++s) {
     decode_sb(type, row + (size_t)s * gguf_sb_bytes(type), o);
@@ -857,7 +932,7 @@ inline void quantize_act_cpu(const float* x, int M, int K, int8_t* aq, float* as
 // projections: K = 640) is padded to the next multiple with zero blocks (scale 0, dequantizing to zeros).
 inline bool is_small_block_type(uint32_t t) {
   return t == GGML_IQ4_NL || t == GGML_Q2_0 || t == GGML_MXFP4 || t == GGML_Q5_1 || t == GGML_NVFP4 ||
-         t == GGML_Q4_1 || t == GGML_Q5_0 || t == GGML_Q8_1 || t == GGML_Q6_0;  // (since 2026-11-23, #88: on the GPU, no longer requantized to Q8_0 on the CPU)
+         t == GGML_Q4_1 || t == GGML_Q5_0 || t == GGML_Q8_1 || t == GGML_Q6_0 || t == GGML_Q5_0X;
 }
 // Types with a float scale per 32-block (their own block of 32): decoded into the W8 GEMM's
 // native Q8_0 form (w8_variant 4), regrouped on the GPU (scales first), read by moe_rg. The kernels' list of the same
@@ -865,7 +940,8 @@ inline bool is_small_block_type(uint32_t t) {
 // with its own scale as it is decoded, since the per-32 form has no offset: decode.cl decode32.)
 inline bool is_per32_type(uint32_t t) {
   return t == GGML_Q8_0 || t == GGML_Q4_0 || t == GGML_IQ4_NL || t == GGML_Q2_0 || t == GGML_MXFP4 ||
-         t == GGML_Q5_1 || t == GGML_NVFP4 || t == GGML_Q4_1 || t == GGML_Q5_0 || t == GGML_Q8_1 || t == GGML_Q6_0;  // (NVFP4: its per-16 scales folded per 32, nvfp4_block32_w8; Q4_1 as Q5_1)
+         t == GGML_Q5_1 || t == GGML_NVFP4 || t == GGML_Q4_1 || t == GGML_Q5_0 || t == GGML_Q8_1 || t == GGML_Q6_0 ||
+         t == GGML_Q5_0X;
 }
 inline int padded_k(int K) { return (K + 255) / 256 * 256; }
 // N rows of K elements of a small-block type -> N rows of padded_k(K) elements (dst holds N * the padded row bytes)
@@ -883,7 +959,7 @@ inline bool is_w8_type(uint32_t t) {
   switch (t) {
     case GGML_Q2_K: case GGML_Q3_K: case GGML_Q4_K: case GGML_Q5_K: case GGML_Q6_K: case GGML_IQ2_XXS: case GGML_IQ2_XS:
     case GGML_IQ2_S: case GGML_IQ3_XXS: case GGML_IQ3_S: case GGML_IQ1_S: case GGML_IQ1_M: case GGML_IQ4_XS: case GGML_Q8_0: case GGML_Q4_0:
-    case GGML_IQ4_NL: case GGML_Q2_0: case GGML_MXFP4: case GGML_Q5_1: case GGML_NVFP4: case GGML_Q4_1: case GGML_Q5_0: case GGML_Q8_1: case GGML_Q6_0: return true;
+    case GGML_IQ4_NL: case GGML_Q2_0: case GGML_MXFP4: case GGML_Q5_1: case GGML_NVFP4: case GGML_Q4_1: case GGML_Q5_0: case GGML_Q8_1: case GGML_Q6_0: case GGML_Q5_0X: return true;
     default: return false;
   }
 }
@@ -956,6 +1032,14 @@ inline void gpu_raw_sb(uint32_t type, const uint8_t* src, uint8_t* dst) {
       memcpy(dst + 2 * b, src + 26 * b, 2);
       memcpy(dst + 16 + 16 * b, src + 26 * b + 2, 16);
       memcpy(dst + 144 + 8 * b, src + 26 * b + 18, 8);
+    }
+    return;
+  }
+  if (type == GGML_Q5_0X) {  // 8 blocks of 22B (f16 d + 16B ql + 4B SWAR qh) -> 16B scales | 128B ql | 32B qh = 176B
+    for (int b = 0; b < 8; ++b) {
+      memcpy(dst + 2 * b, src + 22 * b, 2);
+      memcpy(dst + 16 + 16 * b, src + 22 * b + 2, 16);
+      memcpy(dst + 144 + 4 * b, src + 22 * b + 18, 4);
     }
     return;
   }

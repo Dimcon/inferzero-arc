@@ -381,9 +381,60 @@ struct ExpertStore {
   uint32_t rec_type(uint32_t t) const {
     if (float_to_q8 && is_float_type(t)) return (uint32_t)GGML_Q8_0;
     if (repack_q6k && t == GGML_Q6_K) return (uint32_t)GGML_Q6_0;
-    if (repack_q5k && t == GGML_Q5_K) return (uint32_t)GGML_Q5_0;
+    if (repack_q5k && t == GGML_Q5_K) return (uint32_t)GGML_Q5_0X;
     if (repack_q4k && t == GGML_Q4_K) return (uint32_t)GGML_Q4_0;
     return t;
+  }
+  // Disk-headroom safety pre-check for auto-enabled sidecar repacking (Spec 0003): returns true if a valid matching
+  // .experts file already exists on disk, OR if the target filesystem has >= file_bytes + min_free_bytes available.
+  bool can_open_or_build(const GgufFile& f, const std::string& gguf_path, const std::vector<std::string>& prefixes,
+                         int n_exp, uint64_t min_free_bytes, uint64_t* out_need = nullptr,
+                         uint64_t* out_avail = nullptr, std::string* out_path = nullptr) const {
+    const bool package = f.has("inferzero.package");
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const uint64_t gsize = fs::file_size(gguf_path, ec);
+    const auto gtime = fs::last_write_time(gguf_path, ec).time_since_epoch().count();
+    const std::string name = fs::path(gguf_path).stem().string();
+    uint64_t fp = 1469598103934665603ull;
+    auto mix = [&](const void* p, size_t n) { for (size_t i = 0; i < n; ++i) { fp ^= ((const uint8_t*)p)[i]; fp *= 1099511628211ull; } };
+    mix(&gsize, 8);
+    mix(&gtime, sizeof(gtime));
+    mix(name.data(), name.size());
+    mix(&kVersion, 4);
+    if (float_to_q8) mix("float experts as Q8_0", 21);
+    if (!fp_extra.empty()) mix(fp_extra.data(), fp_extra.size());
+    char hex[17];
+    snprintf(hex, sizeof hex, "%016llx", (unsigned long long)fp);
+    const std::string file = name + "-" + std::string(hex).substr(0, 8) + ".experts";
+    const std::string cand_path = place(gguf_path, name, file, false);
+    if (out_path) *out_path = cand_path;
+    std::vector<LayerInfo> cand_layers(prefixes.size(), LayerInfo{});
+    uint64_t off = kAlign * ((64 + prefixes.size() * 80 + kAlign - 1) / kAlign);
+    for (size_t l = 0; l < prefixes.size(); ++l) {
+      if (prefixes[l].empty()) continue;
+      LayerInfo& L = cand_layers[l];
+      uint64_t sum = 0;
+      for (int i = 0; i < 3; ++i) {
+        const Src m = src(f, prefixes[l], i);
+        const GgufTensor& t = *m.t;
+        L.type[i] = rec_type(t.type);
+        const uint64_t rows = m.rows, nsb = (uint64_t)padded_k((int)t.dims[0]) / 256;
+        L.part[i] = rows * nsb * (uint64_t)raw_padded_sb_bytes(L.type[i]);
+        sum += L.part[i];
+      }
+      L.rec = (sum + kAlign - 1) / kAlign * kAlign;
+      L.off = off;
+      off += L.rec * n_exp;
+    }
+    const uint64_t need = off;
+    if (out_need) *out_need = need;
+    if (valid_file(cand_path, fp, cand_layers, n_exp, need, package)) return true;
+    const auto dir = fs::path(cand_path).parent_path();
+    const auto sp = fs::space(dir.empty() ? fs::path(".") : dir, ec);
+    if (out_avail) *out_avail = ec ? 0 : (uint64_t)sp.available;
+    if (ec) return true;
+    return (uint64_t)sp.available >= need + min_free_bytes;
   }
   void open_or_build(const GgufFile& f, const std::string& gguf_path, const std::vector<std::string>& prefixes, int n_exp,
                      const std::string& fixed_path = "") {
@@ -773,23 +824,27 @@ struct ExpertStore {
     uint32_t magic, version;
     uint64_t fingerprint, layers, experts, bytes;
   };
-  bool valid(uint64_t fp, bool any_fp = false) {
+  static bool valid_file(const std::string& p, uint64_t fp, const std::vector<LayerInfo>& ls, int n_exp,
+                         uint64_t fbytes, bool any_fp = false) {
     std::error_code ec;
-    if (!std::filesystem::exists(path, ec) || std::filesystem::file_size(path, ec) != file_bytes) return false;
-    FILE* f = fopen(path.c_str(), "rb");
+    if (!std::filesystem::exists(p, ec) || std::filesystem::file_size(p, ec) != fbytes) return false;
+    FILE* f = fopen(p.c_str(), "rb");
     if (!f) return false;
     Header h{};
     // (version 1, the only one: the layers' checksums (S12) sit in the padding after the layer table, kSumsMagic)
     const bool ok = fread(&h, sizeof h, 1, f) == 1 && h.magic == kMagic && h.version == kVersion &&
                     (any_fp || h.fingerprint == fp) &&
-                    h.layers == layers.size() && h.experts == (uint64_t)n_expert && h.bytes == file_bytes;
+                    h.layers == ls.size() && h.experts == (uint64_t)n_exp && h.bytes == fbytes;
     bool same = ok;
-    for (size_t l = 0; same && l < layers.size(); ++l) {
+    for (size_t l = 0; same && l < ls.size(); ++l) {
       LayerInfo li{};
-      same = fread(&li, sizeof li, 1, f) == 1 && li == layers[l];
+      same = fread(&li, sizeof li, 1, f) == 1 && li == ls[l];
     }
     fclose(f);
     return same;
+  }
+  bool valid(uint64_t fp, bool any_fp = false) {
+    return valid_file(path, fp, layers, n_expert, file_bytes, any_fp);
   }
   // ---- S12 (2026-11-21): a checksum of each layer's bytes, in the header after the layer table (the room the layout
   // already keeps: 80 bytes a layer, 56 used), marked by kSumsMagic there. The header's version stays 1 (it is also
@@ -1104,6 +1159,7 @@ struct ExpertStore {
                 dequant_row(t[i]->type, base[i] + (row1 + r) * srow, K, fr.data());
                 if (ty == GGML_Q8_0) q = quantize_rows_q8_0(fr.data(), 1, Kp);
                 else if (ty == GGML_Q6_0) q = quantize_rows_q6_0(fr.data(), 1, Kp);
+                else if (ty == GGML_Q5_0X) q = quantize_rows_q5_0x(fr.data(), 1, Kp);
                 else if (ty == GGML_Q5_0) q = quantize_rows_q5_0(fr.data(), 1, Kp);
                 else if (ty == GGML_Q4_0) q = quantize_rows_q4_0(fr.data(), 1, Kp);
                 else throw std::runtime_error("ExpertStore: unsupported repack target type " + std::string(ggml_type_name(ty)));

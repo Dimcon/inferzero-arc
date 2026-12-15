@@ -37,18 +37,19 @@
 #define Q4_1 3  // (#88, 2026-11-23: as Q5_1 without the fifth bit; it was requantized to Q8_0 on the CPU at load)
 #define Q5_0 6  // (the same day: d (q - 16), q = 0..31, exact in int8)
 #define Q8_1 9  // (the same day: d q with a block sum the GEMV does not need, exact in int8)
-#define Q6_0 44 // (Spec 0003 Track B: 208B/sb regrouped per-32 symmetric 6-bit: 16B f16 scales | 128B ql | 64B SWAR qh)
+#define Q6_0 44  // (Spec 0003 Track B: 208B/sb regrouped per-32 symmetric 6-bit: 16B f16 scales | 128B ql | 64B SWAR qh)
+#define Q5_0X 45 // (Spec 0003 Track B: 176B/sb regrouped per-32 symmetric 5-bit: 16B f16 scales | 128B ql | 32B SWAR qh)
 // The per-type lists, in one place (a new type goes here, and in src/quants.h is_per32_type / is_small_block_type):
 // per-32 float scales (decoded into the W8 GEMM's VARIANT 4 layout: one f32 per 32-block in the header; C++
 // is_per32_type)
 #define PER32 (QT == Q8_0 || QT == Q4_0 || QT == IQ4_NL || QT == Q2_0 || QT == MXFP4 || QT == Q5_1 || QT == Q4_1 || QT == Q5_0 || QT == Q8_1 || \
-               QT == NVFP4 || QT == Q6_0)
+               QT == NVFP4 || QT == Q6_0 || QT == Q5_0X)
 // a vector decoder, vblock (gemv_v, and the experts' MOE_VB / moe_rg): each 32-block read straight into registers
 // (NVFP4 only in its exact per-16 form, NV16: the expert kernels of -DMOE_Q; its folded form stays on decode32, so
 //  gemv_v and the dense paths are as before. 2026-11-24, after skipzx-lab's B60: the per-tile experts still 1.50x /
 //  1.64x IQ4_NL's time through the staged window, #45)
 #define VB_TYPE (QT == IQ4_XS || QT == Q6_K || QT == Q4_0 || QT == Q8_0 || QT == IQ4_NL || QT == Q2_0 || \
-                 QT == MXFP4 || (QT == NVFP4 && NV16_ON) || QT == Q6_0)
+                 QT == MXFP4 || (QT == NVFP4 && NV16_ON) || QT == Q6_0 || QT == Q5_0X)
 
 // header uints per superblock and lane: W8 (d, dmin, 16 scales, 16 mins) or, for PER32, the 8 f32 block scales in
 // the layout of the GEMM's native Q8_0 form (kernels/gemm.cl QTYPE 8), which reads the decoded weights directly
@@ -122,6 +123,8 @@
 #define BB 144  // (4 blocks of 64: the 16 UE4M3 scale bytes, then 4 x 32 code bytes)
 #elif QT == Q6_0
 #define BB 208  // (8 blocks of 32: 16B f16 scales, 128B low nibbles, 64B SWAR high 2 bits)
+#elif QT == Q5_0X
+#define BB 176  // (8 blocks of 32: 16B f16 scales, 128B low nibbles, 32B SWAR high bit)
 #else
 #error "unsupported QT"
 #endif
@@ -245,6 +248,8 @@ inline uint q2_word(uint b) {
 }
 // Per-byte (q - 8) for 4-bit unsigned values, without cross-byte borrows.
 inline uint sub8_bytes(uint q) { return ((q | 0x80808080u) - 0x08080808u) ^ 0x80808080u; }
+// Per-byte (q - 16) for 5-bit unsigned values, without cross-byte borrows.
+inline uint sub16_bytes(uint q) { return ((q | 0x80808080u) - 0x10101010u) ^ 0x80808080u; }
 // Per-byte (q - 32) for 6-bit unsigned values, without cross-byte borrows.
 inline uint sub32_bytes(uint q) { return ((q | 0x80808080u) - 0x20202020u) ^ 0x80808080u; }
 
@@ -358,6 +363,20 @@ inline void decode32(const uchar* p, int ib, const uint* grid, const uint* aux, 
       const uint v = rd32(blk + 4 * k);
       w[k] = sub32_bytes((v & 0x0F0F0F0Fu) | (((qh0 >> (2 * k)) & 0x03030303u) << 4));
       w[k + 4] = sub32_bytes(((v >> 4) & 0x0F0F0F0Fu) | (((qh1 >> (2 * k)) & 0x03030303u) << 4));
+    }
+  }
+#elif QT == Q5_0X
+  {
+    // GPU form (src/quants.h gpu_raw_sb): 8 f16 scales (16B), 8 x 16B low nibbles (128B), 8 x 4B SWAR high bit (32B)
+    const uchar* blk = p + 16 + 16 * ib;
+    d = f16(rd16(p + 2 * ib));
+    sc0 = sc1 = 1;
+    const uint qh = rd32(p + 144 + 4 * ib);
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const uint v = rd32(blk + 4 * k);
+      w[k] = sub16_bytes((v & 0x0F0F0F0Fu) | (((qh >> k) & 0x01010101u) << 4));
+      w[k + 4] = sub16_bytes(((v >> 4) & 0x0F0F0F0Fu) | (((qh >> (4 + k)) & 0x01010101u) << 4));
     }
   }
 #elif QT == IQ4_NL
@@ -1943,6 +1962,19 @@ inline void vblock(__global const uchar* p, int ib, __local const uint* kt, uint
     const uint qk = k == 0 ? q.x : k == 1 ? q.y : k == 2 ? q.z : q.w;
     w[k] = sub32_bytes((qk & 0x0F0F0F0Fu) | (((qh.x >> (2 * k)) & 0x03030303u) << 4));
     w[4 + k] = sub32_bytes(((qk >> 4) & 0x0F0F0F0Fu) | (((qh.y >> (2 * k)) & 0x03030303u) << 4));
+  }
+#elif QT == Q5_0X
+  const uint4 q = vload4(0, pu + 4 + 4 * ib);
+  const uint qh = pu[36 + ib];
+  *d = f16(((__global const ushort*)p)[ib]);
+  *dmin = 0.0f;
+  *sc0 = *sc1 = 1;
+  *mn0 = *mn1 = 0;
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const uint qk = k == 0 ? q.x : k == 1 ? q.y : k == 2 ? q.z : q.w;
+    w[k] = sub16_bytes((qk & 0x0F0F0F0Fu) | (((qh >> k) & 0x01010101u) << 4));
+    w[4 + k] = sub16_bytes(((qk >> 4) & 0x0F0F0F0Fu) | (((qh >> (4 + k)) & 0x01010101u) << 4));
   }
 #elif defined(GRID_OFF)
   // codebook types: the block's bytes with 16-bit vector loads (offsets 2 mod 4), codebook / signs from local memory
