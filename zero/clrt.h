@@ -71,8 +71,14 @@ struct ZKernel {
   // engine's slots repoint): the same value again is not set again (a launch keeps the arguments it was appended with)
   // (gen: zrt::mem_gen when it was set. Level Zero takes a buffer argument's allocation when it is set, not only its
   //  address: after a free, a new buffer at the same address must be set again, see zrt::mem_free)
-  struct Arg { uint8_t sz = 0; bool set = false; uint32_t gen = 0; unsigned char v[16]; };
+  struct Arg { uint8_t sz = 0; bool set = false; bool ze_synced = false; uint32_t gen = 0; unsigned char v[16]; };
   std::vector<Arg> args;
+  // (ARC_SUBGRAPH_REPLAY, zero/subgraph_replay.h: shadow arg/group-size dirty flags & suggestion cache)
+  bool ze_dirty = false;
+  bool ze_gs_dirty = false;
+  bool sg_untracked = false;
+  int sg_nargs = -1;
+  uint32_t sug_gs[3]{}, sug_ls[3]{};
   // (ARC_GRF's per-kernel override, a test: k is the kernel built at grf_ovr registers, alt the same kernel as its
   //  program was built, given every argument too. A launch asking more work-items than k takes (grf_max) swaps them
   //  for good: the override refused for that kernel, said once. zrt::grf_spec)
@@ -158,6 +164,12 @@ struct cl_buffer_region { size_t origin, size; };
 // server's threads, Whisper / Qwen3-ASR, the expert prefetch); a multi-GPU shard's thread sets its own (engine_tp.h).
 namespace zrt {
 struct Mapping;
+struct SubgraphReplay;  // (ARC_SUBGRAPH_REPLAY, zero/subgraph_replay.h)
+inline thread_local bool sg_active_tl = false;
+inline void sg_flush_if(Dev& d);
+inline void sg_sync_kernel(ZKernel* k);
+inline bool sg_launch(Dev& d, ZKernel* k, const ze_group_count_t& gc, const uint32_t ls[3]);
+inline void sg_on_kernel_release();
 struct Dev {
   ze_device_handle_t dev = nullptr;
   ze_command_list_handle_t cl = nullptr;
@@ -226,6 +238,7 @@ struct Dev {
   // (batch_append_for's answer for this GPU, looked up once: batching() asks it at every launch)
   mutable std::atomic<void*> batch_app{nullptr};
   mutable std::atomic<int> batch_app_known{0};
+  std::atomic<SubgraphReplay*> sg{nullptr};  // (ARC_SUBGRAPH_REPLAY, zero/subgraph_replay.h)
 };
 // a wait that gave up (Dev::sync_timeout_ns / abort): the split model's shards are out of step afterwards
 struct GpuWaitError : std::runtime_error {
@@ -656,9 +669,9 @@ inline std::vector<WhySnap> why_snap() {
   return v;
 }
 // d's immediate list, for a command that is not a kernel: what was recorded goes first
-inline ze_command_list_handle_t imm(Dev& d) { cut_note(d); flush(d); return d.cl; }
+inline ze_command_list_handle_t imm(Dev& d) { cut_note(d); sg_flush_if(d); flush(d); return d.cl; }
 // (the same for a kernel: no cut)
-inline ze_command_list_handle_t imm_k(Dev& d) { flush(d); return d.cl; }
+inline ze_command_list_handle_t imm_k(Dev& d) { sg_flush_if(d); flush(d); return d.cl; }
 inline ze_command_list_handle_t imm() { return imm(D()); }
 // the list to record d's next kernel into: a free one of the pool (64 lists; one whose earlier recording has not run
 // yet is waited for, which only happens when the GPU is 64 lists behind)
@@ -817,6 +830,7 @@ inline void sync() {
   Dev& d = D();
   if (launch_stats_on()) ++sync_n;
   cut_note(d);
+  sg_flush_if(d);
   if (d.rec) {
     flush(d);
     d.rec_cap = 0;  // (the GPU will be idle: the next lists start small again)
@@ -853,6 +867,7 @@ template <class W>
 inline void wait_guarded(W w) {
   Dev& d = D();
   cut_note(d);
+  sg_flush_if(d);
   const WaitNote wn;
   Dev& gd = d.g();
   if (!tp_guarded || (gd.sync_timeout_ns.load() == UINT64_MAX && !gd.abort.load())) {
@@ -1817,6 +1832,11 @@ inline void grf_refuse(ZKernel* k, uint32_t asked) {
   }
   std::swap(k->k, k->alt);
   k->gx = k->gy = k->gz = 0;
+  k->sug_ls[0] = 0;
+  k->ze_dirty = true;
+  k->ze_gs_dirty = true;
+  for (ZKernel::Arg& a : k->args) a.ze_synced = false;
+  sg_on_kernel_release();  // (underlying ze_kernel_handle_t swapped: drop cached subgraph lists)
   const int ovr = k->grf_ovr;
   k->grf_ovr = -ovr;
   static std::mutex mu;
@@ -1854,7 +1874,19 @@ inline cl_int clSetKernelArg(cl_kernel k, cl_uint i, size_t sz, const void* v) {
   if ((cache || zrt::watch_ms > 0) && v && sz <= sizeof(ZKernel::Arg::v) && i < 64) {  // (local memory, v null: set each time)
     if (k->args.size() <= i) k->args.resize(i + 1);
     a = &k->args[i];
-    if (cache && a->set && a->sz == sz && a->gen == gen && memcmp(a->v, v, sz) == 0) return CL_SUCCESS;
+    if (__builtin_expect(zrt::sg_active_tl, 0) && cache && !k->alt && !k->grf_own && !k->sg_untracked) {
+      if (a->set && a->sz == sz && a->gen == gen && memcmp(a->v, v, sz) == 0) return CL_SUCCESS;
+      a->sz = (uint8_t)sz;
+      a->gen = gen;
+      memcpy(a->v, v, sz);
+      a->set = true;
+      a->ze_synced = false;
+      k->ze_dirty = true;
+      return CL_SUCCESS;
+    }
+    if (cache && a->set && a->ze_synced && a->sz == sz && a->gen == gen && memcmp(a->v, v, sz) == 0) return CL_SUCCESS;
+  } else {
+    k->sg_untracked = true;
   }
   if (zeKernelSetArgumentValue(k->k, i, sz, v) != ZE_RESULT_SUCCESS) {
     if (a) a->set = false;
@@ -1875,6 +1907,7 @@ inline cl_int clSetKernelArg(cl_kernel k, cl_uint i, size_t sz, const void* v) {
     a->gen = gen;
     memcpy(a->v, v, sz);
     a->set = true;
+    a->ze_synced = true;
   }
   return CL_SUCCESS;
 }
@@ -1911,10 +1944,11 @@ inline void print_last_launch() {
 // at the launch, and runz ended (exit 5; 2026-12-05)
 inline bool kernel_group_fits(cl_kernel k, uint32_t x, uint32_t* limit = nullptr) {
   if (limit) *limit = 0;
-  if (k->gx == x && k->gy == 1 && k->gz == 1) return true;
+  if (!k->ze_gs_dirty && k->gx == x && k->gy == 1 && k->gz == 1) return true;
   if (k->grf_ovr > 0 && (k->alt || k->grf_own) && k->grf_max && x > k->grf_max) zrt::grf_refuse(k, x);  // (ARC_GRF)
   if (zeKernelSetGroupSize(k->k, x, 1, 1) == ZE_RESULT_SUCCESS) {
     k->gx = x, k->gy = 1, k->gz = 1;
+    k->ze_gs_dirty = false;
     return true;
   }
   if (limit) {  // (the reported limit, for the message only)
@@ -1942,6 +1976,8 @@ inline cl_int clEnqueueNDRangeKernel(cl_command_queue, cl_kernel k, cl_uint dim,
   }
   if (l) {
     for (cl_uint d = 0; d < dim; ++d) ls[d] = (uint32_t)l[d];
+  } else if (k->sug_ls[0] && k->sug_gs[0] == gs[0] && k->sug_gs[1] == gs[1] && k->sug_gs[2] == gs[2]) {
+    ls[0] = k->sug_ls[0], ls[1] = k->sug_ls[1], ls[2] = k->sug_ls[2];
   } else {
     ZE_CHECK(zeKernelSuggestGroupSize(k->k, gs[0], gs[1], gs[2], &ls[0], &ls[1], &ls[2]));
     // (Level Zero runs whole work-groups only: a group size that does not divide the global size would start
@@ -1949,13 +1985,11 @@ inline cl_int clEnqueueNDRangeKernel(cl_command_queue, cl_kernel k, cl_uint dim,
     //  the suggestion)
     for (int d = 0; d < 3; ++d)
       while (ls[d] > 1 && gs[d] % ls[d]) --ls[d];
+    k->sug_gs[0] = gs[0], k->sug_gs[1] = gs[1], k->sug_gs[2] = gs[2];
+    k->sug_ls[0] = ls[0], k->sug_ls[1] = ls[1], k->sug_ls[2] = ls[2];
   }
   if (k->grf_ovr > 0 && (k->alt || k->grf_own) && k->grf_max && ls[0] * ls[1] * ls[2] > k->grf_max)  // (ARC_GRF: a group too big for it)
     zrt::grf_refuse(k, ls[0] * ls[1] * ls[2]);
-  if (ls[0] != k->gx || ls[1] != k->gy || ls[2] != k->gz) {
-    ZE_CHECK(zeKernelSetGroupSize(k->k, ls[0], ls[1], ls[2]));
-    k->gx = ls[0], k->gy = ls[1], k->gz = ls[2];
-  }
   ze_group_count_t gc{(gs[0] + ls[0] - 1) / ls[0], (gs[1] + ls[1] - 1) / ls[1], (gs[2] + ls[2] - 1) / ls[2]};
   if (gs[0] % ls[0] || gs[1] % ls[1] || gs[2] % ls[2]) {
     // OpenCL would run a smaller last work-group; here the last group runs whole and its extra work-items would
@@ -1975,6 +2009,18 @@ inline cl_int clEnqueueNDRangeKernel(cl_command_queue, cl_kernel k, cl_uint dim,
   // (ARC_BATCH: recorded, see zrt::batch_max; a kernel with an event, ARC_ZE_SYNC_EACH or ARC_FAKE_OOM: as before)
   // (the switches once; whether this GPU batches, per GPU: tiered placement P0)
   static const bool batch_ok = !(getenv("ARC_ZE_SYNC_EACH") && atoi(getenv("ARC_ZE_SYNC_EACH")) != 0) && !getenv("ARC_FAKE_OOM");
+  if (__builtin_expect(zrt::sg_active_tl, 0) && batch_ok && !sig) {
+    if (ls[0] != k->gx || ls[1] != k->gy || ls[2] != k->gz) {
+      k->gx = ls[0], k->gy = ls[1], k->gz = ls[2];
+      k->ze_gs_dirty = true;
+    }
+    if (zrt::sg_launch(zrt::D(), k, gc, ls)) return CL_SUCCESS;
+  }
+  if (ls[0] != k->gx || ls[1] != k->gy || ls[2] != k->gz) {
+    k->gx = ls[0], k->gy = ls[1], k->gz = ls[2];
+    k->ze_gs_dirty = true;
+  }
+  if (__builtin_expect(k->ze_dirty || k->ze_gs_dirty, 0)) zrt::sg_sync_kernel(k);
   if (batch_ok && !sig && zrt::batching(zrt::D())) {
     zrt::Dev& d = zrt::D();
     if (zeCommandListAppendLaunchKernel(zrt::rec_list(d), k->k, &gc, nullptr, 0, nullptr) == ZE_RESULT_SUCCESS) {
@@ -2036,6 +2082,7 @@ inline cl_int clReleaseEvent(cl_event e) {  // (only kernel events are real: bac
 }
 inline cl_int clReleaseKernel(cl_kernel k) {
   if (!k) return CL_SUCCESS;
+  zrt::sg_on_kernel_release();  // (drop any cached subgraph command lists before destroying kernel handles)
   if (zrt::last_k == k) zrt::last_k = nullptr;  // (the crash log must not read a kernel that is gone)
   {
     const char* nm = k->name.c_str();
@@ -3001,3 +3048,5 @@ template <typename T> inline void set_last_arg(cl_kernel k, const T& v) {
   if (kp.numKernelArgs == 0) throw std::runtime_error("set_last_arg: a kernel without arguments");
   set_args(k, kp.numKernelArgs - 1, v);
 }
+
+#include "subgraph_replay.h"  // (ARC_SUBGRAPH_REPLAY: Spec 0003 REQ-4 static-subgraph mutable L0 replay)
