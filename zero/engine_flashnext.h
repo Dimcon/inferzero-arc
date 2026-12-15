@@ -29,10 +29,41 @@
     static const bool on = !getenv("ARC_HC_CFUSE") || atoi(getenv("ARC_HC_CFUSE")) != 0;
     return on;
   }
+  // ARC_HC_PREFILL_FUSE=0/1 (Spec 0003 REQ-3, opt-in, bit-for-bit): on prompt chunks (T > 8), fuse hc_combine into
+  // hc_norm_quant (-DHC_NORM_CMB) and run hc_gate_mean_quant with coalesced SLM transpose (-DHC_MIX_SLM) and zero idle
+  // sub-groups (lws = min(256, (E / 256) * 16)).
+  static bool hc_prefill_fuse_on() {
+    static const bool on = getenv("ARC_HC_PREFILL_FUSE") && atoi(getenv("ARC_HC_PREFILL_FUSE")) != 0;
+    return on;
+  }
+  // ARC_HC_W8_1PASS=0/1/2 (Spec 0003 REQ-3, opt-in): on prompt chunks with ARC_HC_W8=1, skip the 2nd residual
+  // quantization & 2nd GEMM pass. 1 = 1-pass both hc_down & hc_up; 2 = 1-pass hc_up only (keeps hc_down 2-pass).
+  static int hc_w8_1pass_mode() {
+    static const int m = getenv("ARC_HC_W8_1PASS") ? atoi(getenv("ARC_HC_W8_1PASS")) : 0;
+    return (m == 1 || m == 2) ? m : 0;
+  }
+  // ARC_HC_UP_FUSEQ=0/1/2 (Spec 0003 REQ-3, opt-in, bit-for-bit): on single-token decode (T == 1, act32 == 1), fuse
+  // quant_rows(hco_) directly into hc_up1 via SLM + sub-group reductions with ZERO global atomics and ZERO inter-WG
+  // fences (local size 512 = 32 sub-groups/WG = 1 or 2 complete act32 blocks/WG; 1 = 32 cols/WG, 2 = 64 cols/WG).
+  int hc_up_fuseq_mode(int T, int act32) const {
+    static const int env = getenv("ARC_HC_UP_FUSEQ") ? atoi(getenv("ARC_HC_UP_FUSEQ")) : 0;
+    if (env <= 0 || T != 1 || act32 != 1 || (hp.n_embd % 32) != 0) return 0;
+    return (env >= 2 && (hp.n_embd % 64) == 0) ? 2 : 1;
+  }
+  // ARC_HC_KS=8/4 (Spec 0003 REQ-3, opt-in): K-slice count for single-token hc_down1/hc_up1 (default 8; 4 fits in one
+  // wave on 1,280-thread BMG-G21 and avoids double-reading res/out when SL == E).
+  int hc_decode_ks(int T) const {
+    static const int env = getenv("ARC_HC_KS") ? atoi(getenv("ARC_HC_KS")) : 8;
+    if (T != 1 || env != 4) return 8;
+    const int E = hp.n_embd, W = hp.hce(), SL = W / 4;
+    if (W % 4 != 0 || SL % 256 != 0 || E % SL != 0 || SL > 10240 / 4) return 8;
+    return 4;
+  }
   // (whether hc_mix may take the combine before it: one row, the fused path's shape, and nothing reading the streams
-  //  between (the debug rows off))
+  //  between (the debug rows off); or prompt chunks with ARC_HC_PREFILL_FUSE=1)
   bool hc_cfuse_ok(int T) const {
-    return hc_cfuse_on() && T == 1 && hc_shape_ok() && hp.hce() <= 10240 && hc_lr_pad() <= 1024;
+    if (T == 1) return hc_cfuse_on() && hc_shape_ok() && hp.hce() <= 10240 && hc_lr_pad() <= 1024;
+    return T > 8 && hc_prefill_fuse_on() && hp.n_embd % 256 == 0 && hp.hc_n <= 16;
   }
   // ARC_HC_LFUSE (2026-12-09, default on, =0 off): a layer's FFN combine left to the next layer's attention mixer
   // (run_layer): hc_pend_ld_ its row stride (-1: none), hc_pend_il_ its layer. hc_lfuse_seq_ is false in the chunked
@@ -80,18 +111,20 @@
       const std::string shp = hc_shape_defs(n), cmbd = cmb ? " -DHC_CMB" : "";
       if (cmb && !hc_cw_) hc_cw_ = buf(64 * 4);
       const bool tail = hc_tail_ok(T, n);
-      cl_kernel k1 = kernel("ops", rt + hc_weight_defs(down) + (rinv_pre ? " -DHC_RINV" : "") + shp + cmbd +
+      const int ks = hc_decode_ks(T);
+      const std::string ksd = ks != 8 ? " -DHC_KS=" + std::to_string(ks) : std::string();
+      cl_kernel k1 = kernel("ops", rt + hc_weight_defs(down) + (rinv_pre ? " -DHC_RINV" : "") + shp + cmbd + ksd +
                                        (tail ? " -DHC_TAIL=" + std::to_string(n - 16) : std::string()), "hc_down1");
       set_args(k1, 0, x_, rr, normw, e, hc, eps, down.raw, n, hc_xn_, hc_rinv_);
       if (cmb) {  // (the combine's operands, after hc_down1's 10 arguments: hc_combine's but its ld, one row)
         int off = hp.hc_lr;
         set_args(k1, 10, hco_, hc_lo_, off, hc_cw_);
       }
-      size_t g1[2] = {(size_t)256 * ((n + 15) / 16 - (tail ? 1 : 0)), 8}, l1[2] = {256, 1};  // (8 K slices: HC_KS)
+      size_t g1[2] = {(size_t)256 * ((n + 15) / 16 - (tail ? 1 : 0)), (size_t)ks}, l1[2] = {256, 1};
       // (each launch's bytes for --prof-gen's rate, every array counted once: the weights, the residual rows and the
       //  norm's weights read, the partial sums written / read, the mixed rows and the block input's int8 rows written;
       //  with the combine inside, the block output read too and the streams written by hc_up1)
-      const uint64_t res_b = (uint64_t)4 * W * T, nw_b = (uint64_t)4 * W, part_b = (uint64_t)4 * 8 * n * T;
+      const uint64_t res_b = (uint64_t)4 * W * T, nw_b = (uint64_t)4 * W, part_b = (uint64_t)4 * ks * n * T;
       launch_bytes(raw_bytes(down) + res_b + nw_b + part_b + (cmb ? (uint64_t)4 * E : 0));
       run("hc_down1", k1, 2, g1, l1);
       // (ARC_HC_UPN, 2026-12-07: hc_up1 with every stream's row loaded before the reductions, -DHC_UPN; bit for bit.
@@ -100,19 +133,26 @@
       //  ARC_HC_RINV (faster on the laptop's Xe-LPG, a B580 and a B390, see hc_combine); =0 off)
       static const bool upn_env = !getenv("ARC_HC_UPN") || atoi(getenv("ARC_HC_UPN")) != 0;
       const std::string upn = upn_env && HC <= 8 && T == 1 ? " -DHC_UPN=" + std::to_string(HC) : std::string();
+      const int fuseq = hc_up_fuseq_mode(T, act32);
+      const std::string fqd = fuseq > 0 ? " -DHC_UP_FUSEQ=" + std::to_string(fuseq) : std::string();
       // (hc_up1 with the shape for one row only: built so for 3-8 rows it spilled on the laptop's driver, 1,056-4,224
       //  bytes a thread, F32 and Q8S alike; hc_down1 did not at any row count)
-      cl_kernel k2 = kernel("ops", rt + hc_weight_defs(up) + upn + (T == 1 ? shp : std::string()) + cmbd, "hc_up1");
+      cl_kernel k2 = kernel("ops", rt + hc_weight_defs(up) + upn + (T == 1 ? shp : std::string()) + cmbd + ksd + fqd, "hc_up1");
       set_args(k2, 0, x_, rr, normw, hc_rinv_, hc_xn_, n, hc_lo_, lr, kp, e, hc, up.raw, hco_);
-      if (cmb) set_args(k2, 13, hc_cw_);  // (the streams' combine weights, hc_down1 wrote them)
-      size_t g2 = (size_t)256 * ((E + 15) / 16), l2 = 256;
-      launch_bytes(raw_bytes(up) + part_b + res_b + nw_b + (uint64_t)4 * E * T + (cmb ? res_b : 0));
+      int up_arg = 13;
+      if (cmb) set_args(k2, up_arg++, hc_cw_);  // (the streams' combine weights, hc_down1 wrote them)
+      if (fuseq > 0) {
+        int mm = Mp;
+        set_args(k2, up_arg, aq_, asc_, absum_, mm);
+      }
+      const size_t l2 = fuseq > 0 ? 512 : 256;
+      const size_t g2 = fuseq > 0 ? (size_t)512 * (E / (32 * fuseq)) : (size_t)256 * ((E + 15) / 16);
+      launch_bytes(raw_bytes(up) + part_b + res_b + nw_b + (uint64_t)4 * E * T + (cmb ? res_b : 0) +
+                   (fuseq > 0 ? (uint64_t)(q2mm_ ? 2 : 1) * E : 0));
       run("hc_up1", k2, 1, &g2, &l2);
       rd_bytes += raw_bytes(down) + raw_bytes(up);
-      // (a launch of its own: inside hc_up1 the last work-group to finish quantized a superblock, with fences and a
-      //  counter, slower on every kind measured: a B60 7 %, a B70 7.2 %, 3 B50s 3.6 %, the laptop 1.7 %; removed
-      //  2026-12-13, docs/before-after.md)
-      quant_rows(hco_, E, Mp, T, act32);
+      // (without ARC_HC_UP_FUSEQ: standalone quant_rows; with ARC_HC_UP_FUSEQ=1/2: zero-fence SLM epilogue inside hc_up1)
+      if (fuseq == 0) quant_rows(hco_, E, Mp, T, act32);
       return;
     }
     // (ARC_HC_W8=1, 2026-12-08, opt-in: where the mixers take f32 (Qwen4's both modes, hc_bf16()) and their rows are
@@ -136,11 +176,20 @@
                       (int)hc_bf16(), (int)down.type, (unsigned)up.type, HC * E, KP);
       }
     }
+    const int w8_1p = w8 ? hc_w8_1pass_mode() : 0;
+    const bool w8_1p_dn = w8_1p == 1, w8_1p_up = w8_1p == 1 || w8_1p == 2;
     const int a32m = w8 ? 0 : act32;  // (the mixers' activation scales: per 256 with ARC_HC_W8)
     {
-      cl_kernel k = kernel("ops", "", "hc_norm_quant");
+      std::string ndefs;
+      if (cmb) ndefs += " -DHC_NORM_CMB";
+      if (w8_1p_dn) ndefs += " -DHC_NO_Q2";
+      cl_kernel k = kernel("ops", ndefs, "hc_norm_quant");
       int rr = r0, e = E, hc = HC, mm = Mp, tt = T, a32 = a32m;
       set_args(k, 0, x_, rr, normw, e, hc, mm, tt, eps, hc_xn_, aq_, asc_, absum_, a32);
+      if (cmb) {
+        int cld = cmb_ld, coff = hp.hc_lr;
+        set_args(k, 13, hco_, hc_lo_, cld, coff);
+      }
       size_t gws[2] = {256, (size_t)Mp}, lws[2] = {256, 1};
       run("hc_norm", k, 2, gws, lws);
     }
@@ -175,10 +224,17 @@
       static bool w8_logged = false;
       if (!w8_logged) {
         w8_logged = true;
-        zlog::eprintf("HC mixers of prompt chunks: int8, two passes, per-256 scales (ARC_HC_W8=1)\n");
+        if (w8_1p == 1)
+          zlog::eprintf("HC mixers of prompt chunks: int8, 1-pass (down+up), per-256 scales (ARC_HC_W8=1, ARC_HC_W8_1PASS=1)\n");
+        else if (w8_1p == 2)
+          zlog::eprintf("HC mixers of prompt chunks: int8, 1-pass up / 2-pass down, per-256 scales (ARC_HC_W8=1, ARC_HC_W8_1PASS=2)\n");
+        else
+          zlog::eprintf("HC mixers of prompt chunks: int8, two passes, per-256 scales (ARC_HC_W8=1)\n");
       }
-      const int K1 = HC * E, npass = q2mm_ ? 1 : 2;  // (a two-pass model: each call takes both)
-      for (int pass = 0; pass < npass; ++pass) {
+      const int K1 = HC * E;
+      const int npass_dn = (q2mm_ || w8_1p_dn) ? 1 : 2;
+      const int npass_up = (q2mm_ || w8_1p_up) ? 1 : 2;
+      for (int pass = 0; pass < npass_dn; ++pass) {
         if (pass) {  // (the residual of hc_norm_quant's rows, quantized the same way)
           cl_kernel k = kernel("ops", "", "hc_xn_quant_res");
           int kk = K1, mm = Mp, tt = T, a32 = 0;
@@ -186,18 +242,22 @@
           size_t gws[2] = {(size_t)16 * K1 / 256, (size_t)Mp}, lws[2] = {16, 1};
           run("hc_norm", k, 2, gws, lws);
         }
+        struct Q2Off { bool& f; bool was; ~Q2Off() { f = was; } } q2_keep{q2_off_, q2_off_};
+        if (w8_1p_dn) q2_off_ = true;
         linear("hc_down", down, Mp, hc_lo_, LD, 0, pass, false);
       }
-      for (int pass = 0; pass < npass; ++pass) {
-        cl_kernel k = kernel("ops", "", pass ? "hc_lo_quant_res" : "hc_lo_quant");
+      for (int pass = 0; pass < npass_up; ++pass) {
+        cl_kernel k = kernel("ops", (!pass && w8_1p_up) ? " -DHC_NO_Q2" : "", pass ? "hc_lo_quant_res" : "hc_lo_quant");
         int lr = LR, ld = LD, kp = KP, hc = HC, mm = Mp, tt = T, a32 = 0;
         set_args(k, 0, hc_lo_, lr, ld, kp, hc, mm, tt, aq_, asc_, absum_, a32);
         size_t gws[2] = {(size_t)16 * KP / 256, (size_t)Mp}, lws[2] = {16, 1};
         run("hc_lo", k, 2, gws, lws);
         if (up.type == GGML_Q8_0) {
+          struct Q2Off { bool& f; bool was; ~Q2Off() { f = was; } } q2_keep{q2_off_, q2_off_};
+          if (w8_1p_up) q2_off_ = true;
           linear("hc_up", up, Mp, hc_gate_, W, 0, pass, false);
         } else {
-          cl_kernel kq = kernel("ops", "-DHCF_ROWS=16", "hc_gemm_q8s");
+          cl_kernel kq = kernel("ops", std::string("-DHCF_ROWS=16") + (w8_1p_up ? " -DHC_NO_Q2" : ""), "hc_gemm_q8s");
           int kk = KP, nn = W, lc = W, mm2 = Mp, ac = pass;
           set_args(kq, 0, aq_, asc_, kk, up.raw, nn, hc_gate_, lc, mm2, ac);
           size_t g2[2] = {(size_t)256 * ((W + 255) / 256), (size_t)(Mp + 15) / 16}, l2[2] = {256, 1};
@@ -231,10 +291,14 @@
       }
     }
     {
-      cl_kernel k = kernel("ops", chunk_grf(T), "hc_gate_mean_quant");
+      const bool mix_slm = hc_prefill_fuse_on() && E >= 256 && (E % 256) == 0;
+      const int nsg = mix_slm ? std::min(16, E / 256) : 16;
+      const std::string mdefs = chunk_grf(T) + (mix_slm ? " -DHC_MIX_SLM -DHC_MIX_NSG=" + std::to_string(nsg) : std::string());
+      cl_kernel k = kernel("ops", mdefs, "hc_gate_mean_quant");
       int e = E, hc = HC, mm = Mp, tt = T, a32 = act32;
       set_args(k, 0, hc_xn_, hc_gate_, e, hc, mm, tt, hco_, aq_, asc_, absum_, a32);
-      size_t gws[2] = {256, (size_t)Mp}, lws[2] = {256, 1};
+      const size_t l0 = (size_t)nsg * 16;
+      size_t gws[2] = {l0, (size_t)Mp}, lws[2] = {l0, 1};
       run("hc_mix", k, 2, gws, lws);
     }
   }

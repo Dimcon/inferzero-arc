@@ -1167,6 +1167,12 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
   // (set before a forward() by a caller that feeds a prompt in pieces, for that call: the prompt's tokens right after
   //  the call's n in the same array, whose n-gram rows it may read in ahead; a hint, nothing else reads them)
   int prompt_more = 0;
+  // (Spec 0003 REQ-4, ARC_SUBGRAPH_REPLAY: static-subgraph mutable L0 replay for single-token decode steps)
+  bool sg_moe_all_in_ = false;
+  bool sg_replay_ok(int n) const {
+    return n == 1 && zrt::sg_mode() != 0 && !profile && !dsp_ && batch_.empty() && !spec_ && pp_first() && pp_last() &&
+           !hp.inkling && !hp.gemma && !hp.ds41;
+  }
   const std::vector<float>& forward(const int* tokens, int n) {
     deferred_ = false;  // (engine_compact.h: this call's head, if deferred, sets it again)
     TP_MIRROR(forward(tokens, n), TpMirror::kLogits, 0);
@@ -1219,6 +1225,8 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       const int T = std::min(step, n - c0);
       // pad to a multiple of 128 tokens so GEMM work-groups always get 8 token tiles (rows beyond T are zero)
       const int Mp = T >= 128 ? std::min((T + 127) / 128 * 128, max_chunk) : (T + 15) / 16 * 16;
+      zrt::SgScope sg_step(sg_replay_ok(n), bound_slot());
+      if (sg_step.on) sg_moe_all_in_ = !xc_ || (xe2_xall() && xc_->all_in());
       if (by_layer) keep_block();
       ring_guard(T);  // (Gemma: a snapshot's rings' window copied before this chunk overwrites it)
       {
@@ -1252,7 +1260,10 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
         if (profile) collect_profile();
         continue;
       }
-      if (mtp_block_) mtp_prefill(tokens + c0, T, Mp, pos - T);
+      if (mtp_block_) {
+        zrt::SgPause sg_mtp;
+        mtp_prefill(tokens + c0, T, Mp, pos - T);
+      }
       if (c0 + T >= n) {
         zbisect::Scope bs_hd("head", [] { zrt::sync(); }, 2);
         head(T);
@@ -2381,6 +2392,9 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
         fclose(f);
       }
       {
+        const bool sg_pause_moe =
+            zrt::sg_active_tl && (zrt::sg_mode() == 2 || (xc_ && !xc_->pinned(L.il) && (!sg_moe_all_in_ || !xc_->all_in_ok)));
+        zrt::SgPause sg_moe(sg_pause_moe);
         zbisect::Scope bs_moe("moe", [] { zrt::sync(); }, 3);
         layer_moe(L, T, Mp);
       }
@@ -2406,8 +2420,13 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     else if (tp_att_idle_) tp_attn_idle();  // (ARC_TP_ATT_KVSPLIT: skip attention compute; this shard still holds one kv-head's weights and KV cache)
     else layer_attn(L, T, Mp);
     if (dbg_rows) dbg_row(T - 1);
-    if (hp.moe) layer_moe(L, T, Mp);
-    else layer_ffn(L, T, Mp);
+    if (hp.moe) {
+      const bool sg_pause_moe =
+          zrt::sg_active_tl && (zrt::sg_mode() == 2 || (xc_ && !xc_->pinned(L.il) && (!sg_moe_all_in_ || !xc_->all_in_ok)));
+      zrt::SgPause sg_moe(sg_pause_moe);
+      layer_moe(L, T, Mp);
+    } else
+      layer_ffn(L, T, Mp);
     if (dbg_rows) dbg_row(T - 1);
     if (dfl_) dfl_capture(L.il, T, Mp);
   }
