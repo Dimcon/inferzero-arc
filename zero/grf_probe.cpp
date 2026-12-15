@@ -95,12 +95,12 @@ int main(int argc, char** argv) {
   ze_context_handle_t ctx;
   ze_context_desc_t cd{ZE_STYPE_CONTEXT_DESC, nullptr, 0};
   ZE_CHECK(zeContextCreate(drv, &cd, &ctx));
-  HMODULE zl = GetModuleHandleA("ze_loader.dll");
-  auto qcreate = (PFN_qcreate)GetProcAddress(zl, "zeCommandQueueCreate");
-  auto lcreate = (PFN_lcreate)GetProcAddress(zl, "zeCommandListCreate");
-  auto lclose = (PFN_lclose)GetProcAddress(zl, "zeCommandListClose");
-  auto qexec = (PFN_qexec)GetProcAddress(zl, "zeCommandQueueExecuteCommandLists");
-  auto qsync = (PFN_qsync)GetProcAddress(zl, "zeCommandQueueSynchronize");
+  void* zl = plat::dl_loaded("ze_loader.dll", "libze_loader.so.1");
+  auto qcreate = (PFN_qcreate)plat::dl_sym(zl, "zeCommandQueueCreate");
+  auto lcreate = (PFN_lcreate)plat::dl_sym(zl, "zeCommandListCreate");
+  auto lclose = (PFN_lclose)plat::dl_sym(zl, "zeCommandListClose");
+  auto qexec = (PFN_qexec)plat::dl_sym(zl, "zeCommandQueueExecuteCommandLists");
+  auto qsync = (PFN_qsync)plat::dl_sym(zl, "zeCommandQueueSynchronize");
   ze_command_queue_desc_t qd{ZE_STYPE_COMMAND_QUEUE_DESC, nullptr, 0, 0, 0, 0, 0};
   ze_command_list_handle_t imm;
   ZE_CHECK(zeCommandListCreateImmediate(ctx, dev, &qd, &imm));

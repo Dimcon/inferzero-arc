@@ -71,11 +71,11 @@ int main(int argc, char** argv) {
   }
   setvbuf(stdout, nullptr, _IONBF, 0);  // (output redirected to a file: none lost if an error ends the process)
   if (!ze_load()) { zlog::eprintf("cannot load ze_loader.dll (Level Zero, part of the Intel graphics driver)\n"); return 1; }
-  HMODULE zl = GetModuleHandleA("ze_loader.dll");
-  AppendSignal = (PFN_sig)GetProcAddress(zl, "zeCommandListAppendSignalEvent");
-  AppendWait = (PFN_wait)GetProcAddress(zl, "zeCommandListAppendWaitOnEvents");
-  AppendReset = (PFN_reset)GetProcAddress(zl, "zeCommandListAppendEventReset");
-  GetExt = (PFN_ext)GetProcAddress(zl, "zeDriverGetExtensionFunctionAddress");
+  void* zl = plat::dl_loaded("ze_loader.dll", "libze_loader.so.1");
+  AppendSignal = (PFN_sig)plat::dl_sym(zl, "zeCommandListAppendSignalEvent");
+  AppendWait = (PFN_wait)plat::dl_sym(zl, "zeCommandListAppendWaitOnEvents");
+  AppendReset = (PFN_reset)plat::dl_sym(zl, "zeCommandListAppendEventReset");
+  GetExt = (PFN_ext)plat::dl_sym(zl, "zeDriverGetExtensionFunctionAddress");
   if (!AppendSignal || !AppendWait || !AppendReset) { zlog::eprintf("ze_loader.dll lacks the event functions\n"); return 1; }
   ZE_CHECK(zeInit(1));
   uint32_t nd = 0;
