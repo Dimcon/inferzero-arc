@@ -939,6 +939,17 @@ __kernel void moe_rg(__global const uchar* raw, int N, int K, __global const uin
     for (int s = 0; s < nsb; ++s) {
 #ifdef RG_VB
       __global const uchar* sbp = wrow + (size_t)s * BBP;
+#elif !defined(RG_SG8)
+      barrier(CLK_LOCAL_MEM_FENCE);
+#pragma unroll
+      for (int r = 0; r < 16; ++r) {
+        const int rr = gc * 16 + r < N ? r : 0;
+        __global const uint* rsrc = (__global const uint*)(ebase + (size_t)rr * nsb * BBP + (size_t)s * BBP);
+#pragma unroll
+        for (int i = lane; i < BBP / 4; i += 16) lsbu[r][i] = rsrc[i];
+      }
+      barrier(CLK_LOCAL_MEM_FENCE);
+      const uchar* p = (const uchar*)lsbu[lane];
 #else
       uint sbu[BBP / 4];
       {
@@ -1093,6 +1104,8 @@ __kernel void moe_rg(__global const uchar* raw, int N, int K, __global const uin
     kt[i] = ((tabs[VB_TAB + (i % 16) / 4] >> (8 * ((i % 16) % 4))) & 0xFFu) << (8 * (i / 16));
   barrier(CLK_LOCAL_MEM_FENCE);
 #endif
+#elif !defined(RG_SG8)
+  __local uint lsbu[16][BBP / 4];  // coalesced 16-row super-block staging (lws = {16, 1})
 #endif
   const int lane = get_sub_group_local_id(), gc = get_group_id(0), nsb = K / 256, t_end = tstart[ne];
   for (int t = tstart[0] + gy; t < t_end; t += ngy) {
@@ -1107,9 +1120,11 @@ __kernel void moe_rg(__global const uchar* raw, int N, int K, __global const uin
 #endif
     const int n = gc * 16 + lane;  // this lane's weight row
 #ifdef XCACHE
-    __global const uchar* wrow = (__global const uchar*)xaddr[e] + xoff + (size_t)n * nsb * BBP;
+    __global const uchar* ebase = (__global const uchar*)xaddr[e] + xoff + (size_t)(gc * 16) * nsb * BBP;
+    __global const uchar* wrow = ebase + (size_t)lane * nsb * BBP;
 #else
-    __global const uchar* wrow = raw + ((size_t)e * N + n) * nsb * BBP;
+    __global const uchar* ebase = raw + ((size_t)e * N + (size_t)(gc * 16)) * nsb * BBP;
+    __global const uchar* wrow = ebase + (size_t)lane * nsb * BBP;
 #endif
     // (-DRG_TH=8: the tile's 16 slots in two halves of 8, each over the whole row: half the sums live, the weights
     //  decoded twice; each slot's steps in the same order, so the same results bit for bit)
@@ -1124,6 +1139,17 @@ __kernel void moe_rg(__global const uchar* raw, int N, int K, __global const uin
     for (int s = 0; s < nsb; ++s) {
 #ifdef RG_VB
       __global const uchar* sbp = wrow + (size_t)s * BBP;
+#elif !defined(RG_SG8)
+      barrier(CLK_LOCAL_MEM_FENCE);
+#pragma unroll
+      for (int r = 0; r < 16; ++r) {
+        const int rr = gc * 16 + r < N ? r : 0;
+        __global const uint* rsrc = (__global const uint*)(ebase + (size_t)rr * nsb * BBP + (size_t)s * BBP);
+#pragma unroll
+        for (int i = lane; i < BBP / 4; i += 16) lsbu[r][i] = rsrc[i];
+      }
+      barrier(CLK_LOCAL_MEM_FENCE);
+      const uchar* p = (const uchar*)lsbu[lane];
 #else
       uint sbu[BBP / 4];
       {
