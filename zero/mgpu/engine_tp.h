@@ -1603,10 +1603,15 @@ class TpEngine {
     //  (#90). A generated token's sums are small and latency-bound, so set, they go direct where the GPUs can reach
     //  each other, whatever the bandwidth check says; ARC_TP_P2P=0 / =prompt still decide)
     const char* dsw = getenv("ARC_TP_DEVSYNC");
+#ifdef _WIN32
+    const bool devsync_on = dsw && atoi(dsw) != 0;
+#else
+    const bool devsync_on = dsw ? atoi(dsw) != 0 : (all_b && n > 1);
+#endif
     // (a check that chose host memory for all keeps the prompt chunks there: generated tokens direct only,
     //  p2p_tokens_only; one that chose the prompt-only split goes all direct, the prompt being direct already)
     bool devsync_forced = false, tokens_only = false;
-    if (dsw && atoi(dsw) != 0 && want < 0 && peer && !sim && (!use || prompt_auto)) {
+    if (devsync_on && want < 0 && peer && !sim && (!use || prompt_auto)) {
       tokens_only = !use;
       use = devsync_forced = true, prompt_auto = false;
     }
@@ -1662,7 +1667,7 @@ class TpEngine {
                       : "through host memory", why.c_str());
     // ARC_TP_DEVSYNC=1: a generated token's sums meet on the GPUs (TpComm::devsync). Direct sums on distinct GPUs only
     // (one GPU's lists waiting on each other can deadlock, tpo_wait). Off unless asked.
-    if (const char* ds = getenv("ARC_TP_DEVSYNC"); ds && atoi(ds) != 0 && use && !comm_.p2p_prompt_only && !sim && n > 1) {
+    if (devsync_on && use && !comm_.p2p_prompt_only && !sim && n > 1) {
       const char* no = nullptr;
       typedef ze_result_t(__stdcall * PFN_ext)(ze_driver_handle_t, const char*, void**);
       void* zl = plat::dl_loaded("ze_loader.dll", "libze_loader.so.1");

@@ -41,13 +41,13 @@ gemm::Plan plan_f32(const gemm::F32In& a) const {
     //  only read the weights fewer times (a 2,048-row chunk at 16: 128 times); ARC_HCF_ROWS=16 / 32. Not 64: its rows,
     //  64 x 256 floats, are the whole 64 KiB of local memory (self audit 2026-11-19))
     static const int hcf_rows = [] {
-      const int v = getenv("ARC_HCF_ROWS") ? atoi(getenv("ARC_HCF_ROWS")) : 16;
+      const int v = getenv("ARC_HCF_ROWS") ? atoi(getenv("ARC_HCF_ROWS")) : (zrt::bmg_g21() ? 32 : 16);
       return v == 32 ? v : 16;
     }();
     // (ARC_HCF_NB=n: output columns a work-item, 1 / 2 / 4, ops_flashnext.cl hc_gemm_f32: each input read once from
     //  local memory for all n; the same sums in the same order, bit-identical at any n)
     static const int hcf_nb = [] {
-      const int v = getenv("ARC_HCF_NB") ? atoi(getenv("ARC_HCF_NB")) : 1;
+      const int v = getenv("ARC_HCF_NB") ? atoi(getenv("ARC_HCF_NB")) : (zrt::bmg_g21() ? 4 : 1);
       return v == 2 || v == 4 ? v : 1;
     }();
     f.rows = hcf_rows;
