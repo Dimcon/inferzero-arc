@@ -16,6 +16,9 @@ __kernel void hc_norm_quant(__global const float* res, int r0, __global const fl
   const bool valid = m < M_valid;
   __global const float* xr = res + (size_t)(r0 + m) * HCE;
   __local float rs[16];
+#if SG == 16
+  __local float lbuf[16][256];
+#endif
   for (int c = 0; c < HC; ++c) {
     float ss = 0.0f;
     if (valid)
@@ -25,13 +28,28 @@ __kernel void hc_norm_quant(__global const float* res, int r0, __global const fl
   }
   barrier(CLK_LOCAL_MEM_FENCE);
   for (int s = sg; s < HCE / 256; s += get_num_sub_groups()) {
-    const int base = s * 256 + 16 * lane, c = (s * 256) / E;
+    const int c = (s * 256) / E;
     const float r = rs[c];
     float v[16];
+#if SG == 16
+    const int sbase = s * 256;
+#pragma unroll
+    for (int k = 0; k < 16; ++k) {
+      const int idx = sbase + k * 16 + lane;
+      const float val = valid ? xr[idx] * r * w[idx] : 0.0f;
+      xn[(size_t)m * HCE + idx] = val;
+      lbuf[sg][k * 16 + lane] = val;
+    }
+    sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+#pragma unroll
+    for (int i = 0; i < 16; ++i) v[i] = lbuf[sg][16 * lane + i];
+#else
+    const int base = s * 256 + 16 * lane;
 #pragma unroll
     for (int i = 0; i < 16; ++i) v[i] = valid ? xr[base + i] * r * w[base + i] : 0.0f;
 #pragma unroll
     for (int i = 0; i < 16; ++i) xn[(size_t)m * HCE + base + i] = v[i];
+#endif
     quant_store16(v, s, m, M, HCE, aq, asc, absum, act32);
   }
 }
