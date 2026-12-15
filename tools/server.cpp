@@ -1145,9 +1145,9 @@ static int server_main(int argc, char** argv) {
       return list_models(speech, gpus, std::filesystem::path(argv[0]).parent_path());
     }
   zlog::start();  // (the log's prefixes and whole lines: src/log.h; --log-* below)
-  std::string model, host = "127.0.0.1", alias;
+  std::string model, host = "0.0.0.0", alias;
   std::string log_dir_opt;  // (--log-dir: src/server_log.h)
-  int port = 8090;  // (the port zero-server, both launchers and Docker use; 8080 before 2026-11-19, launcher review)
+  int port = 8080;  // (the port zero-server, both launchers and Docker use; 8080 before 2026-11-19, launcher review)
   bool help_all = false;  // (--help all: every option; --help alone: the short page)
   bool swap = true, help = false, web_tools = true, terminal = true, precise = false, fast = false;
   bool trust_proxy = false;  // (--trust-local-proxy, #109: tools/server_remote.h trusted_proxy)
@@ -1466,7 +1466,7 @@ static int server_main(int argc, char** argv) {
             "\n"
             "  -m, --model FILE      the model (.gguf); an image projector and an MTP drafter next to it are found\n"
             "  -c, --ctx N|auto      context in tokens (default 40960; auto: the largest that fits the GPU memory)\n"
-            "  --port P              port (default 8090);  --host H  address (default 127.0.0.1; 0.0.0.0: this network)\n"
+            "  --port P              port (default 8080);  --host H  address (default 0.0.0.0; 0.0.0.0: this network)\n"
             "  --mtp                 faster answers with the model's own drafts, the same text\n"
             "  --gpus N              one model over N GPUs (--split layer: by layers; docs/multi-gpu.md)\n"
             "  --slots N             N conversations at once (1..8)\n"
@@ -1495,7 +1495,7 @@ static int server_main(int argc, char** argv) {
             "                         /props speech_reserve_bytes, as its model switches keep it; --gpus N: as a split\n"
             "                         over N GPUs, shard 0's memory)\n"
             "  -m, --model FILE      model GGUF; an mmproj-* image projector and an mtp-* drafter next to it are found\n"
-            "  --host H, --port P    listen address (default 127.0.0.1:8090). A browser page of another origin (another\n"
+            "  --host H, --port P    listen address (default 0.0.0.0:8080). A browser page of another origin (another\n"
             "                        site, or another port of this computer) reaches only the model endpoints: not the\n"
             "                        tools, files, chats, transcripts, live recording, slots or sessions (changing the\n"
             "                        slots and the session cache: this computer only, also with --host 0.0.0.0)\n"

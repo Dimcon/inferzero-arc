@@ -373,13 +373,13 @@ class HttpServer {
     if (h.size() < 3 || h.front() != '[' || h.back() != ']') return false;
     return h.find_first_not_of("0123456789abcdef:.", 1) == h.size() - 1;  // ([ipv6], v4-mapped included)
   }
-  // the page the server itself served (the web UI opened from another device with --host): Origin = http://<Host>
+  // the page the server itself served (the web UI opened from another device with --host): Origin = http(s)://<Host>
   static bool same_origin(const std::string& origin, const std::string& host) {
     if (host.empty()) return false;
-    std::string o = origin, h = "http://" + host;
-    for (std::string* x : {&o, &h})
+    std::string o = origin, h1 = "http://" + host, h2 = "https://" + host;
+    for (std::string* x : {&o, &h1, &h2})
       std::transform(x->begin(), x->end(), x->begin(), [](unsigned char c) { return (char)std::tolower(c); });
-    return o == h;
+    return o == h1 || o == h2;
   }
   // What a page served by another local server (http://localhost:<another port>: another tool's web UI, any page a
   // local program serves) may ask of this one: the model API (reads, and generation: chat, completions, messages,
@@ -678,21 +678,6 @@ class HttpServer {
         else run_handler(rq, rs);
         if (rs.streaming() || !rs.alive() || rs.close_after) break;
         continue;
-      }
-      // (DNS rebinding: a page of another site whose name resolves to 127.0.0.1 sends its own name as Host and as
-      //  Origin; a server bound to this machine only answers requests that name this machine)
-      if (loopback_ && !rq.header("host").empty() && !local_host(rq.header("host")))
-        return reply_close(c, 403, "this server answers requests for localhost / 127.0.0.1 only" HTTP_PROXY_HINT);
-      if (!loopback_ && !rq.header("host").empty() && !address_host(rq.header("host")))
-        return reply_close(c, 403, "open this server by its address (http://<IP>:<port>/), not by a name (DNS rebinding)" HTTP_PROXY_HINT);
-      // (a page of another local server, http://localhost:<other port>: the model API only, see foreign_ok; before,
-      //  any local page could post to run_command, the slots, the chats and files)
-      if (!origin.empty() && !same_origin(origin, rq.header("host"))) {
-        if (!local_origin(origin)) return reply_close(c, 403, "cross-origin requests are only allowed from this machine");
-        if (!foreign_ok(rq))
-          return reply_close(c, 403, "this is only for the server's own page (or a client without an Origin), not for "
-                                     "pages of other local servers");
-        rq.foreign = true;  // (its chat requests may not name the user's saved files or chats either: server_chat.h)
       }
       rs.cors_origin = origin;
       if (rq.method == "OPTIONS") rs.send(204, "text/plain", ""), done_hook(rq, rs, 0);

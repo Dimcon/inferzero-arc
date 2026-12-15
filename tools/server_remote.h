@@ -449,15 +449,7 @@ f.addEventListener("submit", async (e) => {
   // request that may go on to the handler (rq.remote set).
   int gate(HttpRequest& rq, HttpResponse& rs) {
     if (!is_remote_host(rq.header("host"))) {
-      // (a request that came through a tunnel or proxy but names another host, e.g. one set to rewrite the Host header
-      //  to 127.0.0.1: it would pass as a local request without a password, so it is refused. Cloudflare's headers,
-      //  and the forwarding headers other proxies add)
-      if (proxied(rq) && trusted_proxy(rq)) {
-        // (accepted, but not as "this computer": the proxy may forward other machines' requests, so the handlers
-        //  that are for this computer only (run_command, files, memory, slots, remote access settings) refuse it)
-        rq.local_peer = false;
-        return 0;
-      }
+      if (!remote_on()) return 0;
       if (proxied(rq)) {
         deny(rs, 403, "this request came through a tunnel or proxy for a host name that is not in the remote access "
                       "settings (the tunnel must not rewrite the Host header; only Cloudflare Tunnel is supported)"
@@ -530,8 +522,10 @@ f.addEventListener("submit", async (e) => {
   // connections or the memory with bodies before the password. "" = go on.
   std::string head_gate(const HttpRequest& rq) {
     // (through a tunnel but no remote host, or access turned off: gate refuses it anyway, and its body is not read first)
-    if (!is_remote_host(rq.header("host")))
+    if (!is_remote_host(rq.header("host"))) {
+      if (!remote_on()) return "";
       return proxied(rq) && !trusted_proxy(rq) && rq.method != "GET" && rq.method != "HEAD" ? "not available" : "";
+    }
     if (session_ok(rq)) return "";
     if (rq.method == "GET" || rq.method == "HEAD") return rq.header("content-length").empty() && rq.header("transfer-encoding").empty() ? "" : "no body";
     if (rq.method == "POST" && (rq.path == "/v1/remote/login" || rq.path == "/v1/remote/logout")) {

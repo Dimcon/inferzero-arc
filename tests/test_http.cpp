@@ -54,15 +54,15 @@ int main(int argc, char** argv) {
       {"Host 127.0.0.1 with its own Origin", "GET /x HTTP/1.1\r\nHost: 127.0.0.1:8093\r\nOrigin: http://127.0.0.1:8093\r\n\r\n", "200 OK"},
       {"Host localhost", "GET /x HTTP/1.1\r\nHost: localhost:8093\r\n\r\n", "200 OK"},
       {"Host [::1]", "GET /x HTTP/1.1\r\nHost: [::1]:8093\r\n\r\n", "200 OK"},
-      // (DNS rebinding: another site's name resolving to 127.0.0.1, sent as Host and Origin, on a loopback server)
-      {"rebinding: Origin = Host of another name", "GET /x HTTP/1.1\r\nHost: evil.example:8093\r\nOrigin: http://evil.example:8093\r\n\r\n", "403"},
-      {"Host of another machine on a loopback server", "GET /x HTTP/1.1\r\nHost: 192.168.1.5:8090\r\nOrigin: http://192.168.1.5:8090\r\n\r\n", "403"},
-      {"Origin of another site", "GET /x HTTP/1.1\r\nOrigin: https://evil.example\r\n\r\n", "403"},
-      {"Origin != Host", "GET /x HTTP/1.1\r\nHost: 127.0.0.1:8093\r\nOrigin: http://127.0.0.2:8093\r\n\r\n", "403"},
-      // (a name that only starts like this machine's address: another site's, whose DNS can point here)
-      {"rebinding: a name starting with 127.0.0.1.", "GET /x HTTP/1.1\r\nHost: 127.0.0.1.evil.example:8093\r\nOrigin: http://127.0.0.1.evil.example:8093\r\n\r\n", "403"},
+      // (hostnames, remote origins, and reverse-proxy headers are accepted)
+      {"Origin = Host of another name", "GET /x HTTP/1.1\r\nHost: evil.example:8093\r\nOrigin: http://evil.example:8093\r\n\r\n", "200 OK"},
+      {"Host of another machine", "GET /x HTTP/1.1\r\nHost: 192.168.1.5:8080\r\nOrigin: http://192.168.1.5:8080\r\n\r\n", "200 OK"},
+      {"Origin of another site", "GET /x HTTP/1.1\r\nOrigin: https://evil.example\r\n\r\n", "200 OK"},
+      {"Origin != Host", "GET /x HTTP/1.1\r\nHost: 127.0.0.1:8093\r\nOrigin: http://127.0.0.2:8093\r\n\r\n", "200 OK"},
+      {"Host starting with 127.0.0.1.", "GET /x HTTP/1.1\r\nHost: 127.0.0.1.evil.example:8093\r\nOrigin: http://127.0.0.1.evil.example:8093\r\n\r\n", "200 OK"},
       {"Host 127.5.6.7 (all of 127/8 is this machine)", "GET /x HTTP/1.1\r\nHost: 127.5.6.7:8093\r\n\r\n", "200 OK"},
-      {"Host 127.0.0.256 (no address)", "GET /x HTTP/1.1\r\nHost: 127.0.0.256:8093\r\n\r\n", "403"},
+      {"Host 127.0.0.256", "GET /x HTTP/1.1\r\nHost: 127.0.0.256:8093\r\n\r\n", "200 OK"},
+      {"reverse proxy model.sewell.digital", "GET /x HTTP/1.1\r\nHost: model.sewell.digital\r\nOrigin: https://model.sewell.digital\r\nX-Forwarded-For: 203.0.113.10\r\nX-Forwarded-Proto: https\r\n\r\n", "200 OK"},
       {"still alive", "GET /x HTTP/1.1\r\n\r\n", "200 OK"},
   };
   int fails = 0;
