@@ -262,9 +262,10 @@
       hc_rinv_x_ = x_;
       return;
     }
-    cl_kernel k = kernel("ops", "", "hc_combine");
+    const bool vec4 = (e % 4) == 0;
+    cl_kernel k = kernel("ops", vec4 ? "-DHC_VEC4" : "", "hc_combine");
     set_args(k, 0, x_, hco_, hc_lo_, l, off, e, hc);
-    size_t gws[2] = {(size_t)hp.hce(), (size_t)T};
+    size_t gws[2] = {(size_t)(vec4 ? hp.hce() / 4 : hp.hce()), (size_t)T};
     run("hc_combine", k, 2, gws, nullptr);
   }
   // the token ids before the current position, from the PLE layer's state (restored with snapshots / sessions)

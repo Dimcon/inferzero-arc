@@ -443,9 +443,17 @@ __kernel void hc_gemm_f32(__global const float* x, int ld_in, int K, int lo_in, 
 // ld). grid (HC * E, M_valid).
 __kernel void hc_combine(__global float* res, __global const float* out, __global const float* inject, int ld,
                          int off, int E, int HC) {
+#ifdef HC_VEC4
+  const int j4 = get_global_id(0), m = get_global_id(1), E4 = E >> 2, c = j4 / E4, i4 = j4 % E4;
+  const float w = 2.0f / (1.0f + exp(-inject[(size_t)m * ld + off + c] / (float)HC));
+  const float4 o = vload4(i4, out + (size_t)m * E);
+  __global float* dst = res + (size_t)m * HC * E;
+  vstore4(vload4(j4, dst) + w * o, j4, dst);
+#else
   const int j = get_global_id(0), m = get_global_id(1), c = j / E, i = j % E;
   const float w = 2.0f / (1.0f + exp(-inject[(size_t)m * ld + off + c] / (float)HC));
   res[(size_t)m * HC * E + j] += w * out[(size_t)m * E + i];
+#endif
 }
 // hc_combine and the next mixer's per-stream 1 / rms in one (ARC_HC_RINV, 2026-12-07): work-group (c, m) adds stream
 // c of row m as hc_combine does, and sums the squares of the new values as hc_down1's prologue sums them (the same
