@@ -496,7 +496,7 @@
       w.gemm_qtype = 100 + w8_variant_mins(type);
     }
     const size_t qb = w8_bytes_q(N, K), hb = w8_bytes_h(N, K);
-    if (!absent && (w8_resident || w8_part_take(role, qb + hb))) {
+    if (!absent && ((w8_resident && !hp.moe) || w8_part_take(role, qb + hb))) {
       w.wq = buf(qb);
       w.wh = buf(hb);
       if (!opt.dry) decode_w8(w, w.wq, w.wh);
@@ -535,9 +535,11 @@
   //  bytes per 32 values, 1.7x Q4_1's 20. The plans counted the file's bytes: xtronema's B580 (#88), a 27B with Q4_1
   //  tensors, was planned with too few weights in host memory, overfilled the card, and the driver's eviction to
   //  system RAM ran a 15.4 GiB PC out of memory. Other types: the file's bytes, as before)
-  static double stored_bytes(const GgufTensor& t) {
-    // (since 2026-11-23 every quantized type is stored in its own bytes: Q4_1 / Q5_0 / Q8_1 no longer become Q8_0.
-    //  Kept as the plans' one place for a type whose stored form differs from the file's)
+  double stored_bytes(const GgufTensor& t) const {
+    // Account for role-aware dense compression when sizing context & shards.
+    const uint32_t target = dense_target_type(t.name, t.type);
+    if (target != t.type && t.dims.size() >= 2 && t.dims[0] % 256 == 0)
+      return (double)dense_gguf_bytes(target, (int)t.dims[1], (int)t.dims[0]);
     return (double)t.nbytes;
   }
   // (one log line per type that has no GPU kernel and is requantized at load; the float types say nothing, as before;
@@ -547,6 +549,12 @@
     const GgufTensor& t = mat(T(name));
     const int K = (int)t.dims[0], N = (int)t.dims[1];
     up_name_ = name;
+    const uint32_t dtarget = K % 256 == 0 ? dense_target_type(name, t.type) : t.type;
+    if (dtarget != t.type) {
+      if (opt.dry) return make_weight(dtarget, nullptr, dense_gguf_bytes(dtarget, N, K), N, K, weight_role(name));
+      const auto q = dense_fetch_or_requant(name, t.type, t.data, t.nbytes / (size_t)N, N, K, dtarget, t.nbytes);
+      return make_weight(dtarget, q.data(), q.size(), N, K, weight_role(name));
+    }
     if (float_type(t.type)) {
       note_requant(t.type);
       // (in row blocks: the same bytes as the whole matrix at once, without N x K floats in RAM)
@@ -589,8 +597,28 @@
     GgufTensor q8q, q8z;
     std::vector<uint8_t> kq, kz;
     const GgufTensor *pq = &T(p + "attn_qkv.weight"), *pz = &T(p + "attn_gate.weight");
-    // (float qkv / z (a BF16 GGUF: Xiaomi-OCR-0): the same Q8_0 rows load_w makes, stacked as quantized ones are)
-    if (float_type(pq->type) && float_type(pz->type) && !getenv("ARC_NO_QZ_FLT")) {
+    const uint32_t dqt = dense_target_type(p + "attn_qkv.weight", pq->type);
+    const uint32_t dzt = dense_target_type(p + "attn_gate.weight", pz->type);
+    if ((dqt != pq->type || dzt != pz->type) && hp.n_embd % 256 == 0 && dqt == dzt) {
+      const int E = hp.n_embd, C = (int)pq->dims[1], Di = (int)pz->dims[1];
+      if (dqt != pq->type) {
+        if (!opt.dry) kq = dense_fetch_or_requant(p + "attn_qkv.weight", pq->type, pq->data, pq->nbytes / (size_t)C, C, E, dqt, pq->nbytes);
+        q8q = *pq;
+        q8q.type = dqt;
+        q8q.data = opt.dry ? nullptr : kq.data();
+        q8q.nbytes = dense_gguf_bytes(dqt, C, E);
+        pq = &q8q;
+      }
+      if (dzt != pz->type) {
+        if (!opt.dry) kz = dense_fetch_or_requant(p + "attn_gate.weight", pz->type, pz->data, pz->nbytes / (size_t)Di, Di, E, dzt, pz->nbytes);
+        q8z = *pz;
+        q8z.type = dzt;
+        q8z.data = opt.dry ? nullptr : kz.data();
+        q8z.nbytes = dense_gguf_bytes(dzt, Di, E);
+        pz = &q8z;
+      }
+    } else if (float_type(pq->type) && float_type(pz->type) && !getenv("ARC_NO_QZ_FLT")) {
+      // (float qkv / z (a BF16 GGUF: Xiaomi-OCR-0): the same Q8_0 rows load_w makes, stacked as quantized ones are)
       pq = &as_q8(*pq, q8q, kq);
       pz = &as_q8(*pz, q8z, kz);
     }
@@ -606,7 +634,8 @@
     }
     const uint32_t type = tq.type;
     std::vector<uint8_t> ab;
-    {
+    const size_t ab_bytes = (size_t)tp_rows(nab) * (size_t)(E / 32) * 34;
+    if (!opt.dry) {
       const GgufTensor &ta = T(p + "ssm_alpha.weight"), &tb = T(p + "ssm_beta.weight");
       if (mat(ta).nelements() < (uint64_t)nab / 2 * E || mat(tb).nelements() < (uint64_t)nab / 2 * E)
         throw std::runtime_error("unexpected tensor shape: " + ta.name);
@@ -616,16 +645,20 @@
       ab = quantize_rows_q8_0(v.data(), tp_rows(nab), E);
     }
     L.qz_ab = !(hp.hc && fn_ab32() && !tp_on()) && type == GGML_Q8_0 && nab % 16 == 0 && !getenv("ARC_NO_QZAB16");
-    std::vector<uint8_t> cat(tq.nbytes + tz.nbytes + (L.qz_ab ? ab.size() : 0));
-    memcpy(cat.data(), tq.data, tq.nbytes);
-    memcpy(cat.data() + tq.nbytes, tz.data, tz.nbytes);
-    if (L.qz_ab) memcpy(cat.data() + tq.nbytes + tz.nbytes, ab.data(), ab.size());
+    std::vector<uint8_t> cat;
+    const size_t cat_bytes = tq.nbytes + tz.nbytes + (L.qz_ab ? ab_bytes : 0);
+    if (!opt.dry) {
+      cat.resize(cat_bytes);
+      memcpy(cat.data(), tq.data, tq.nbytes);
+      memcpy(cat.data() + tq.nbytes, tz.data, tz.nbytes);
+      if (L.qz_ab) memcpy(cat.data() + tq.nbytes + tz.nbytes, ab.data(), ab.size());
+    }
     L.qz.type = type;
     L.qz.N = C + Di + (L.qz_ab ? nab : 0);
     L.qz.K = E;
     L.qz.role = kRoles - 1;
     up_name_ = p + "attn_qkv.weight + attn_gate.weight";
-    L.qz.raw = upload_padded(type, cat.data(), cat.size(), E % 512 == 0, &L.qz.iq3t);
+    L.qz.raw = upload_padded(type, opt.dry ? nullptr : cat.data(), cat_bytes, E % 512 == 0, &L.qz.iq3t);
     L.qz.host = up_host_;
     has_qz_ = true;
     const size_t sbr = (size_t)E / 256 * raw_padded_sb_bytes(type);
@@ -640,16 +673,16 @@
       return m;
     };
     const cl_mem vq = view(0, C), vz = view(C, Di);
-    L.qkv = make_weight(type, tq.data, tq.nbytes, C, E, weight_role(p + "attn_qkv.weight"), &vq);
-    L.z = make_weight(type, tz.data, tz.nbytes, Di, E, weight_role(p + "attn_gate.weight"), &vz);
+    L.qkv = make_weight(type, opt.dry ? nullptr : tq.data, tq.nbytes, C, E, weight_role(p + "attn_qkv.weight"), &vq);
+    L.z = make_weight(type, opt.dry ? nullptr : tz.data, tz.nbytes, Di, E, weight_role(p + "attn_gate.weight"), &vz);
     L.qkv.iq3t = L.z.iq3t = L.qz.iq3t;  // (views of the stack: its layout; rows start at whole pairs)
     L.qkv.host = L.z.host = L.qz.host;  // (and its memory)
     if (L.qz_ab) {
       const cl_mem va = view(C + Di, nab);
-      L.ab = make_weight(GGML_Q8_0, ab.data(), ab.size(), nab, E, weight_role(p + "ssm_alpha.weight"), &va);  // (nab % 64 == 0: not padded)
-      L.ab.host = L.qz.host;  // (a view of the stack: its memory)
+      L.ab = make_weight(GGML_Q8_0, opt.dry ? nullptr : ab.data(), ab_bytes, nab, E, weight_role(p + "ssm_alpha.weight"), &va);
+      L.ab.host = L.qz.host;
     } else {
-      L.ab = make_weight(GGML_Q8_0, ab.data(), ab.size(), tp_rows(nab), E, weight_role(p + "ssm_alpha.weight"));
+      L.ab = make_weight(GGML_Q8_0, opt.dry ? nullptr : ab.data(), ab_bytes, tp_rows(nab), E, weight_role(p + "ssm_alpha.weight"));
     }
   }
   // Two matrices with the same K stacked by rows, requantized to Q8_0 (the tiny DeltaNet gate projections).
@@ -658,8 +691,16 @@
   // BF16 / F16 / F32 matrices (Qwen3-ASR's BF16 file) are requantized to Q8_0 row by row, as a single one is.
   GpuWeight load_w_stack(std::initializer_list<std::string> names) {
     const GgufTensor& t0 = T(*names.begin());
+    const uint32_t dtarget0 = (int)t0.dims[0] % 256 == 0 ? dense_target_type(*names.begin(), t0.type) : t0.type;
+    bool all_cmp = dtarget0 != t0.type;
+    if (all_cmp) {
+      for (const std::string& n : names) {
+        const GgufTensor& t = T(n);
+        if (t.dims[0] != t0.dims[0] || dense_target_type(n, t.type) != dtarget0) { all_cmp = false; break; }
+      }
+    }
     const bool flt = float_type(t0.type);
-    if (flt) note_requant(t0.type);
+    if (flt && !all_cmp) note_requant(t0.type);
     const int K = (int)t0.dims[0];
     std::vector<uint8_t> cat;
     int N = 0;
@@ -667,7 +708,13 @@
       const GgufTensor& t = T(n);
       if (t.type != t0.type || t.dims[0] != t0.dims[0])
         throw std::runtime_error("load_w_stack: matrices of different shapes or types: " + n);
-      if (flt) {
+      if (all_cmp) {
+        if (!opt.dry) {
+          const int Nr = (int)t.dims[1];
+          const auto q = dense_fetch_or_requant(n, t.type, t.data, t.nbytes / (size_t)Nr, Nr, K, dtarget0, t.nbytes);
+          cat.insert(cat.end(), q.begin(), q.end());
+        }
+      } else if (flt) {
         const auto q = requant_rows_q8_0(t.type, t.data, t.nbytes / (size_t)t.dims[1], (int)t.dims[1], K);
         cat.insert(cat.end(), q.begin(), q.end());
       } else {
@@ -677,6 +724,10 @@
     }
     up_name_.clear();
     for (const std::string& n : names) up_name_ += (up_name_.empty() ? "" : " + ") + n;
+    if (all_cmp) {
+      const size_t bytes = opt.dry ? dense_gguf_bytes(dtarget0, N, K) : cat.size();
+      return make_weight(dtarget0, opt.dry ? nullptr : cat.data(), bytes, N, K, weight_role(*names.begin()));
+    }
     if (flt) return make_weight(GGML_Q8_0, cat.data(), cat.size(), N, K, weight_role(*names.begin()));
     return make_weight(t0.type, cat.data(), cat.size(), N, K, weight_role(*names.begin()));
   }
@@ -720,6 +771,20 @@
     // (more rows than the model's dimension: the padded copy below has room for Np rows only)
     if (N > Np) throw std::runtime_error("unexpected tensor shape: " + name + " has " + std::to_string(N) + " rows, the model " + std::to_string(Np));
     if (K % 256 == 0 && N == Np) return load_w(name);
+    const uint32_t dtarget = dense_target_type(name, t.type);
+    if (dtarget != t.type) {
+      const int Kp = padded_k(K);
+      up_name_ = name;
+      if (opt.dry) return make_weight(dtarget, nullptr, dense_gguf_bytes(dtarget, Np, Kp), Np, Kp, weight_role(name));
+      std::vector<float> v((size_t)Np * Kp, 0.0f), row(K);
+      const size_t src_rb = t.nbytes / (size_t)N;
+      for (int r = 0; r < N; ++r) {
+        dequant_row(t.type, t.data + (size_t)r * src_rb, K, row.data());
+        std::copy(row.begin(), row.end(), v.begin() + (size_t)r * Kp);
+      }
+      auto q = dense_fetch_or_quant_f32(name, v.data(), Np, Kp, dtarget, t.nbytes);
+      return make_weight(dtarget, q.data(), q.size(), Np, Kp, weight_role(name));
+    }
     if (float_type(t.type)) {  // (as load_w: requantized to Q8_0, padded
       const int Kp = padded_k(K);                                            //  with zeros to Np rows of Kp values)
       std::vector<float> v((size_t)Np * Kp, 0.0f);
@@ -747,16 +812,25 @@
   // as one Q8_0 matrix: the GEMM gives both from the same normed input.
   GpuWeight load_hc_down(const std::string& down, const std::string& inject) {
     const int K = hp.hce(), LR = hp.hc_lr, NI = inject.empty() ? 0 : hp.hc_n, N = (LR + NI + 15) / 16 * 16;
-    std::vector<float> v((size_t)N * K, 0.0f);
     const GgufTensor& td = f_.get(down);
     if ((int)td.dims[0] != K || (int)td.dims[1] != LR) throw std::runtime_error("unexpected tensor shape: " + down);
-    dequant_row(td.type, td.data, (int64_t)LR * K, v.data());
-    if (NI) {
-      const GgufTensor& ti = f_.get(inject);
-      if ((int)ti.dims[0] != K || (int)ti.dims[1] != NI) throw std::runtime_error("unexpected tensor shape: " + inject);
-      dequant_row(ti.type, ti.data, (int64_t)NI * K, v.data() + (size_t)LR * K);
+    const GgufTensor* ti = NI ? &f_.get(inject) : nullptr;
+    if (ti && ((int)ti->dims[0] != K || (int)ti->dims[1] != NI)) throw std::runtime_error("unexpected tensor shape: " + inject);
+    const uint32_t dtarget = K % 256 == 0 ? dense_target_type(down, td.type) : td.type;
+    if (dtarget != td.type) {
+      up_name_ = down;
+      if (opt.dry) return make_weight(dtarget, nullptr, dense_gguf_bytes(dtarget, N, K), N, K);
+      std::vector<float> v((size_t)N * K, 0.0f);
+      dequant_row(td.type, td.data, (int64_t)LR * K, v.data());
+      if (ti) dequant_row(ti->type, ti->data, (int64_t)NI * K, v.data() + (size_t)LR * K);
+      const uint64_t orig_b = (uint64_t)td.nbytes + (ti ? (uint64_t)ti->nbytes : 0);
+      auto q = dense_fetch_or_quant_f32(down, v.data(), N, K, dtarget, orig_b);
+      return make_weight(dtarget, q.data(), q.size(), N, K);
     }
-    const std::vector<const GgufTensor*> src = {&td, NI ? &f_.get(inject) : nullptr};
+    std::vector<float> v((size_t)N * K, 0.0f);
+    dequant_row(td.type, td.data, (int64_t)LR * K, v.data());
+    if (ti) dequant_row(ti->type, ti->data, (int64_t)NI * K, v.data() + (size_t)LR * K);
+    const std::vector<const GgufTensor*> src = {&td, ti};
     if (hc_bf16()) return hc_mixer_weight(v, N, K, src);
     auto q8 = hc_q8_rows(v, N, K, src);
     return make_weight(GGML_Q8_0, q8.data(), q8.size(), N, K);
@@ -933,7 +1007,8 @@
   }
   static std::string hc_weight_defs(const GpuWeight& w) { return hc_wdefs((int)w.type); }
   static std::string hc_wdefs(int type) {
-    return type == GGML_F32 ? " -DHC_F32" : type == GGML_BF16 ? " -DHC_BF16" : type == (int)kHcQ8S ? " -DHC_Q8S" : "";
+    return type == GGML_F32 ? " -DHC_F32" : type == GGML_BF16 ? " -DHC_BF16" : type == (int)kHcQ8S ? " -DHC_Q8S"
+         : type == GGML_Q6_0 ? " -DHC_Q6_0" : type == GGML_Q5_0X ? " -DHC_Q5_0X" : type == GGML_Q4_0 ? " -DHC_Q4_0" : "";
   }
   // rows of f32 values that came from BF16 (exact) stored back as BF16, for the -DHC_BF16 kernels
   GpuWeight bf16_weight(const std::vector<float>& v, int N, int K) {
@@ -985,6 +1060,16 @@
     const GgufTensor& t = f_.get(name);
     const int K = hp.hc_lr, N = hp.hce(), KP = hc_lr_pad();
     if ((int)t.dims[0] != K || (int)t.dims[1] != N) throw std::runtime_error("unexpected tensor shape: " + name);
+    const uint32_t dtarget = KP % 256 == 0 ? dense_target_type(name, t.type) : t.type;
+    if (dtarget != t.type) {
+      up_name_ = name;
+      if (opt.dry) return make_weight(dtarget, nullptr, dense_gguf_bytes(dtarget, N, KP), N, KP);
+      std::vector<float> a((size_t)N * K), v((size_t)N * KP, 0.0f);
+      dequant_row(t.type, t.data, (int64_t)N * K, a.data());
+      for (int n = 0; n < N; ++n) memcpy(&v[(size_t)n * KP], &a[(size_t)n * K], (size_t)K * 4);
+      auto q = dense_fetch_or_quant_f32(name, v.data(), N, KP, dtarget, t.nbytes);
+      return make_weight(dtarget, q.data(), q.size(), N, KP);
+    }
     std::vector<float> a((size_t)N * K), v((size_t)N * KP, 0.0f);
     dequant_row(t.type, t.data, (int64_t)N * K, a.data());
     for (int n = 0; n < N; ++n) memcpy(&v[(size_t)n * KP], &a[(size_t)n * K], (size_t)K * 4);
@@ -1064,6 +1149,11 @@
   }
 
   void load_weights() {
+    dense_begin_load();
+    struct DenseEnd {
+      Engine& e;
+      ~DenseEnd() { e.dense_end_load(std::uncaught_exceptions() == 0); }
+    } dense_end_{*this};
     // The output head first: the GPU reads a large buffer allocated late in the load (after gigabytes of other
     // weights) at about half the speed (Gemma 4 12B's 826 MB head: 14 ms per token first, 21-28 ms last).
     // (a layer split's stage, opt.pp_begin / pp_end: its layers only, in layers_ from 0 with each layer's own il; the

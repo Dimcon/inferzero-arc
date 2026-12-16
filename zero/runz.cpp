@@ -1337,6 +1337,13 @@ static int run_main(int argc, char** argv) {
     else if (a == "--driver-reserve-gb" && i + 1 < argc) plat::set_env("ARC_DRIVER_RESERVE_GB", argv[++i]);  // (Engine::driver_slack)
     else if (a == "--act256") eo.act32_all = false;
     else if (a == "--attn-f32") eo.attn_int8 = false;
+    else if (a == "--accuracy") {
+      eo.accuracy = next();
+      if (eo.accuracy != "strict" && eo.accuracy != "relaxed") {
+        zlog::eprintf("--accuracy: strict or relaxed\n");
+        return 1;
+      }
+    }
     else if (a == "--npu") {  // the NPU next to the GPU for prompt chunks (zero/npu): on, off, force
       const std::string v = next();
       eo.npu = v == "on" ? 1 : v == "off" ? 0 : v == "force" ? 2 : -2;

@@ -385,10 +385,22 @@ __kernel void hc_gate_mean_quant(__global const float* xn, __global const float*
 // values: the Q6_K sub-block's d x sc) then the 256 int8 values (q - 32) in order. s x q is the file's value exactly,
 // so with each product taken as (s x q) x x the sums are the f32 rows' bit for bit, at 0.31 of their bytes. The Q8_0
 // form otherwise: 8 f16 scales (one per 32 values), then the values, 272 bytes
-#ifdef HC_Q8S
+#if defined(HC_Q8S)
 #define HC_SBB 320
 #define HC_SBQ 64
 #define HC_SBD(p, l) (((__global const float*)(p))[l])
+#elif defined(HC_Q6_0)
+#define HC_SBB 208
+#define HC_SBQ 16
+#define HC_SBD(p, l) vload_half((l) / 2, (__global const half*)(p))
+#elif defined(HC_Q5_0X)
+#define HC_SBB 176
+#define HC_SBQ 16
+#define HC_SBD(p, l) vload_half((l) / 2, (__global const half*)(p))
+#elif defined(HC_Q4_0)
+#define HC_SBB 144
+#define HC_SBQ 16
+#define HC_SBD(p, l) vload_half((l) / 2, (__global const half*)(p))
 #else
 #define HC_SBB 272
 #define HC_SBQ 16
@@ -503,6 +515,24 @@ __kernel void hc_gemm_f32(__global const float* x, int ld_in, int K, int lo_in, 
           w8[c][0] = q.s0, w8[c][1] = q.s1, w8[c][2] = q.s2, w8[c][3] = q.s3;
           w8[c][4] = q.s4, w8[c][5] = q.s5, w8[c][6] = q.s6, w8[c][7] = q.s7;
         }
+#elif defined(HC_Q6_0) || defined(HC_Q5_0X) || defined(HC_Q4_0)
+        float d[HCF_NB];
+        uint w4[HCF_NB][4];
+        uint qh[HCF_NB];
+        const int ib = l >> 1, hi = l & 1;
+#pragma unroll
+        for (int c = 0; c < HCF_NB; ++c) {
+          d[c] = HC_SBD(p[c], l);
+          const uint4 q = vload4(0, (__global const uint*)(p[c] + 16 + 16 * ib));
+          w4[c][0] = q.x, w4[c][1] = q.y, w4[c][2] = q.z, w4[c][3] = q.w;
+#if defined(HC_Q6_0)
+          qh[c] = ((__global const uint*)(p[c] + 144))[2 * ib + hi];
+#elif defined(HC_Q5_0X)
+          qh[c] = ((__global const uint*)(p[c] + 144))[ib];
+#else
+          qh[c] = 0u;
+#endif
+        }
 #else
         float d[HCF_NB];
         uint w4[HCF_NB][4];
@@ -525,6 +555,20 @@ __kernel void hc_gemm_f32(__global const float* x, int ld_in, int K, int lo_in, 
             const float w = wf[c][j];
 #elif defined(HC_BF16)
             const float w = bf16_at(w8[c][j / 2], j % 2);
+#elif defined(HC_Q6_0)
+            const int kw = j >> 2, mb = j & 3;
+            const int lo4 = (int)((w4[c][kw] >> (8 * mb + 4 * hi)) & 0xFu);
+            const int hi2 = (int)(((qh[c] >> (8 * mb + 2 * kw)) & 0x3u) << 4);
+            const float w = d[c] * (float)((lo4 | hi2) - 32);
+#elif defined(HC_Q5_0X)
+            const int kw = j >> 2, mb = j & 3;
+            const int lo4 = (int)((w4[c][kw] >> (8 * mb + 4 * hi)) & 0xFu);
+            const int hi1 = (int)(((qh[c] >> (8 * mb + 4 * hi + kw)) & 1u) << 4);
+            const float w = d[c] * (float)((lo4 | hi1) - 16);
+#elif defined(HC_Q4_0)
+            const int kw = j >> 2, mb = j & 3;
+            const int lo4 = (int)((w4[c][kw] >> (8 * mb + 4 * hi)) & 0xFu);
+            const float w = d[c] * (float)(lo4 - 8);
 #else
             const float w = d[c] * (float)(char)((w4[c][j / 4] >> (8 * (j % 4))) & 0xFF);
 #endif
@@ -1067,6 +1111,53 @@ inline float q8ssb_dot_v(__global const uchar* p, __local const float* x, int nv
   for (int j = 0; j < 16; ++j) acc += (s * (float)(char)((w[j / 4] >> (8 * (j % 4))) & 0xFF)) * x[16 * j + lane];
   return acc;
 }
+inline float q6_0sb_dot_v(__global const uchar* p, __local const float* x, int nv) {
+  const int lane = get_sub_group_local_id(), ib = lane >> 1, hi = lane & 1;
+  const bool on = 16 * lane < nv;
+  const float d = on ? vload_half(ib, (__global const half*)p) : 0.0f;
+  const uint4 q = on ? vload4(0, (__global const uint*)(p + 16 + 16 * ib)) : (uint4)0;
+  const uint qh = on ? ((__global const uint*)(p + 144))[2 * ib + hi] : 0u;
+  const uint w[4] = {q.x, q.y, q.z, q.w};
+  float acc = 0.0f;
+#pragma unroll
+  for (int j = 0; j < 16; ++j) {
+    const int k = j >> 2, m = j & 3;
+    const int q6 = (int)(((w[k] >> (8 * m + 4 * hi)) & 0xFu) | (((qh >> (8 * m + 2 * k)) & 0x3u) << 4)) - 32;
+    acc += (float)q6 * x[16 * j + lane];
+  }
+  return d * acc;
+}
+inline float q5_0xsb_dot_v(__global const uchar* p, __local const float* x, int nv) {
+  const int lane = get_sub_group_local_id(), ib = lane >> 1, hi = lane & 1;
+  const bool on = 16 * lane < nv;
+  const float d = on ? vload_half(ib, (__global const half*)p) : 0.0f;
+  const uint4 q = on ? vload4(0, (__global const uint*)(p + 16 + 16 * ib)) : (uint4)0;
+  const uint qh = on ? ((__global const uint*)(p + 144))[ib] : 0u;
+  const uint w[4] = {q.x, q.y, q.z, q.w};
+  float acc = 0.0f;
+#pragma unroll
+  for (int j = 0; j < 16; ++j) {
+    const int k = j >> 2, m = j & 3;
+    const int q5 = (int)(((w[k] >> (8 * m + 4 * hi)) & 0xFu) | (((qh >> (8 * m + 4 * hi + k)) & 1u) << 4)) - 16;
+    acc += (float)q5 * x[16 * j + lane];
+  }
+  return d * acc;
+}
+inline float q4_0sb_dot_v(__global const uchar* p, __local const float* x, int nv) {
+  const int lane = get_sub_group_local_id(), ib = lane >> 1, hi = lane & 1;
+  const bool on = 16 * lane < nv;
+  const float d = on ? vload_half(ib, (__global const half*)p) : 0.0f;
+  const uint4 q = on ? vload4(0, (__global const uint*)(p + 16 + 16 * ib)) : (uint4)0;
+  const uint w[4] = {q.x, q.y, q.z, q.w};
+  float acc = 0.0f;
+#pragma unroll
+  for (int j = 0; j < 16; ++j) {
+    const int k = j >> 2, m = j & 3;
+    const int q4 = (int)((w[k] >> (8 * m + 4 * hi)) & 0xFu) - 8;
+    acc += (float)q4 * x[16 * j + lane];
+  }
+  return d * acc;
+}
 // Partial sums of lo[n] = W_down[n] . xn over K slice ks (HCK / KS values; n < N: the low-rank and the inject rows),
 // xn = per-stream RMS norm of res row r0 times w; part [KS][N]; the streams' 1 / rms to rinv. grid (256 * ceil(N / 16),
 // KS), local (256, 1): a sub-group per (row, slice), so enough threads run (one row per sub-group over all of K: 21
@@ -1234,6 +1325,12 @@ __kernel void hc_down1(__global const float* res, int r0, __global const float* 
       acc[r] += bf16sb_dot((__global const ushort*)wd + ((size_t)n * nsb + s0 + sb) * 256, xs[r] + sb * 256);
 #elif defined(HC_Q8S)
       acc[r] += q8ssb_dot_v(wd + ((size_t)n * nsb + s0 + sb) * 320, xs[r] + sb * 256, 256);
+#elif defined(HC_Q6_0)
+      acc[r] += q6_0sb_dot_v(wd + ((size_t)n * nsb + s0 + sb) * 208, xs[r] + sb * 256, 256);
+#elif defined(HC_Q5_0X)
+      acc[r] += q5_0xsb_dot_v(wd + ((size_t)n * nsb + s0 + sb) * 176, xs[r] + sb * 256, 256);
+#elif defined(HC_Q4_0)
+      acc[r] += q4_0sb_dot_v(wd + ((size_t)n * nsb + s0 + sb) * 144, xs[r] + sb * 256, 256);
 #else
       acc[r] += q8sb_dot(wd + ((size_t)n * nsb + s0 + sb) * 272, xs[r] + sb * 256);
 #endif
@@ -1325,6 +1422,12 @@ __kernel void hc_up1(HC_RES_T res, int r0, __global const float* w, __global con
 #define HC_UP_DOT(n, sb, r) bf16sb_dot_v((__global const ushort*)wu + ((size_t)(n) * nsb + (sb)) * 256, xs[r] + (sb) * 256, LR - (sb) * 256)
 #elif defined(HC_Q8S)
 #define HC_UP_DOT(n, sb, r) q8ssb_dot_v(wu + ((size_t)(n) * nsb + (sb)) * 320, xs[r] + (sb) * 256, LR - (sb) * 256)
+#elif defined(HC_Q6_0)
+#define HC_UP_DOT(n, sb, r) q6_0sb_dot_v(wu + ((size_t)(n) * nsb + (sb)) * 208, xs[r] + (sb) * 256, LR - (sb) * 256)
+#elif defined(HC_Q5_0X)
+#define HC_UP_DOT(n, sb, r) q5_0xsb_dot_v(wu + ((size_t)(n) * nsb + (sb)) * 176, xs[r] + (sb) * 256, LR - (sb) * 256)
+#elif defined(HC_Q4_0)
+#define HC_UP_DOT(n, sb, r) q4_0sb_dot_v(wu + ((size_t)(n) * nsb + (sb)) * 144, xs[r] + (sb) * 256, LR - (sb) * 256)
 #else
 #define HC_UP_DOT(n, sb, r) q8sb_dot_v(wu + ((size_t)(n) * nsb + (sb)) * 272, xs[r] + (sb) * 256, LR - (sb) * 256)
 #endif

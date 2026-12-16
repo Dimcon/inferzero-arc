@@ -153,6 +153,7 @@ struct EngineOptions {
   // the GPU. Cache size: expert_cache_gb when > 0, else expert_cache_pct (0..100) of all experts when > 0, else
   // automatic: what is left after the rest of the model within the GPU's memory share less driver_slack().
   bool stream_experts = true;
+  std::string accuracy;  // "", "strict", "relaxed" (REQ-2 dense weight compression preset)
   double expert_cache_gb = 0, expert_cache_pct = 0;
   // RAM tier between the expert cache and the SSD (zero/expert_store.h set_ram), GiB: < 0 automatic (a GPU with
   // memory of its own: the free RAM less 16 GiB, shared by a split model's GPUs; an iGPU: none), 0 none
@@ -1861,6 +1862,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
 #include "engine_sessions.h"  // (saved conversations)
 #include "engine_prompt.h"    // (long prompts layer by layer in the server)
 #include "engine_setup.h"  // (setup)
+#include "dense_compress.h"  // (Spec 0004 REQ-2: role-aware dense weight compression & sidecar cache)
 #include "engine_load.h"  // (the kernels the forward passes use)
 #include "engine_stream.h"  // (expert streaming)
 #include "engine_load_gemma.h"  // (the Gemma 4 weights)

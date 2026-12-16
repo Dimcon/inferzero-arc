@@ -168,7 +168,10 @@
     //  the line below only where the switch asks for it)
     static const int w8_sw = getenv("ARC_HC_W8") ? (atoi(getenv("ARC_HC_W8")) != 0 ? 1 : 0) : -1;
     const bool w8_env = w8_sw >= 0 ? w8_sw == 1 : gemm_defaults().hc_w8;
-    const bool w8 = w8_env && hc_bf16() && down.type == GGML_Q8_0 && (up.type == kHcQ8S || up.type == GGML_Q8_0) &&
+    auto is_hc_w8_t = [](uint32_t t) {
+      return t == GGML_Q8_0 || t == GGML_Q6_0 || t == GGML_Q5_0X || t == GGML_Q4_0;
+    };
+    const bool w8 = w8_env && hc_bf16() && is_hc_w8_t(down.type) && (up.type == kHcQ8S || is_hc_w8_t(up.type)) &&
                     (HC * E) % 256 == 0 && KP % 256 == 0;
     if (w8_sw == 1 && !w8) {
       static bool why_logged = false;
@@ -254,7 +257,7 @@
         set_args(k, 0, hc_lo_, lr, ld, kp, hc, mm, tt, aq_, asc_, absum_, a32);
         size_t gws[2] = {(size_t)16 * KP / 256, (size_t)Mp}, lws[2] = {16, 1};
         run("hc_lo", k, 2, gws, lws);
-        if (up.type == GGML_Q8_0) {
+        if (up.type == GGML_Q8_0 || up.type == GGML_Q6_0 || up.type == GGML_Q5_0X || up.type == GGML_Q4_0) {
           struct Q2Off { bool& f; bool was; ~Q2Off() { f = was; } } q2_keep{q2_off_, q2_off_};
           if (w8_1p_up) q2_off_ = true;
           linear("hc_up", up, Mp, hc_gate_, W, 0, pass, false);

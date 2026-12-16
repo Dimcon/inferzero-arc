@@ -1320,6 +1320,11 @@ static int server_main(int argc, char** argv) {
     else if (a == "--image-max-tokens") so.img_max = atoi(next().c_str());
     else if (a == "--mtp-drafts") so.eo.mtp_drafts = to_int(a, next());
     else if (a == "--mtp-min-p") so.eo.mtp_min_p = (float)to_double(a, next());
+    else if (a == "--accuracy") {
+      so.eo.accuracy = next();
+      if (so.eo.accuracy != "strict" && so.eo.accuracy != "relaxed")
+        throw std::runtime_error(a + ": expected strict or relaxed (got " + so.eo.accuracy + ")");
+    }
     else if (a == "--think-budget") so.think_budget = to_int(a, next());
     else if (a == "--preserve-thinking") so.preserve_thinking = true;
     else if (a == "--kernels") so.eo.kernel_dir = next();

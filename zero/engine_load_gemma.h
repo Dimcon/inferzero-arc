@@ -245,19 +245,35 @@
     //  to 4.5 / 5.5 bits from any type it has, 0.49 -> 0.26 / 0.32 GB on Inkling 2 Mini, read once a token;
     //  ARC_HEAD_Q4 = q4_0, float heads only as before)
     static const std::string hq = getenv("ARC_HEAD_Q") ? getenv("ARC_HEAD_Q") : "";
-    const uint32_t want = hq == "q4_0" ? GGML_Q4_0 : hq == "q5_0" ? GGML_Q5_0 : 0;
-    if (!hq.empty() && !want) throw std::runtime_error("ARC_HEAD_Q: q4_0 or q5_0");
+    const uint32_t env_want = hq == "q4_0" ? GGML_Q4_0 : hq == "q5_0" ? GGML_Q5_0 : 0;
+    if (!hq.empty() && !env_want) throw std::runtime_error("ARC_HEAD_Q: q4_0 or q5_0");
+    const uint32_t dense_want = hq.empty() && lm_head_.K % 256 == 0 ? dense_target_type("output.weight", lt.type) : lt.type;
+    const uint32_t want = env_want ? env_want : (dense_want != lt.type ? dense_want : 0);
     if (want && lt.type != want && lm_head_.K % 32 == 0) {
-      std::vector<float> v((size_t)lm_head_.N * lm_head_.K);
-      dequant_row(lt.type, lt.data, (int)v.size(), v.data());
-      auto qh = want == GGML_Q4_0 ? quantize_rows_q4_0(v.data(), lm_head_.N, lm_head_.K)
-                                  : quantize_rows_q5_0(v.data(), lm_head_.N, lm_head_.K);
+      if (opt.dry) {
+        lm_head_.type = want;
+        lm_head_.raw = upload_padded(want, nullptr, dense_gguf_bytes(want, lm_head_.N, lm_head_.K));
+        lm_head_.host = up_host_;
+        return;
+      }
+      std::vector<uint8_t> qh;
+      if (!env_want && dense_want != lt.type && lm_head_.K % 256 == 0) {
+        qh = dense_fetch_or_requant("output.weight", lt.type, lt.data, lt.nbytes / (size_t)lm_head_.N,
+                                    lm_head_.N, lm_head_.K, want, lt.nbytes);
+      } else {
+        std::vector<float> v((size_t)lm_head_.N * lm_head_.K);
+        dequant_row(lt.type, lt.data, (int)v.size(), v.data());
+        qh = want == GGML_Q4_0 ? quantize_rows_q4_0(v.data(), lm_head_.N, lm_head_.K)
+           : want == GGML_Q5_0X ? quantize_rows_q5_0x(v.data(), lm_head_.N, lm_head_.K)
+           : want == GGML_Q6_0 ? quantize_rows_q6_0(v.data(), lm_head_.N, lm_head_.K)
+                               : quantize_rows_q5_0(v.data(), lm_head_.N, lm_head_.K);
+      }
       lm_head_.type = want;
       lm_head_.raw = upload_padded(want, qh.data(), qh.size());
       lm_head_.host = up_host_;  // (before load_draft_head's own upload)
       load_draft_head(want, qh.data(), qh.size());
-      LOG_INF("output head: %s requantized to %s (ARC_HEAD_Q), %.2f GB\n", ggml_type_name(lt.type), ggml_type_name(want),
-              qh.size() / 1e9);
+      LOG_INF("output head: %s requantized to %s (%s), %.2f GB\n", ggml_type_name(lt.type), ggml_type_name(want),
+              env_want ? "ARC_HEAD_Q" : "dense compress", qh.size() / 1e9);
     } else if (lt.type == GGML_F32 || lt.type == GGML_F16 || lt.type == GGML_BF16) {
       std::vector<float> v((size_t)lm_head_.N * lm_head_.K);
       dequant_row(lt.type, lt.data, (int)v.size(), v.data());

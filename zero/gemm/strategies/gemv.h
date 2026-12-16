@@ -202,8 +202,9 @@ bool gemv_mt_grf256() const {
 // whose codebook decoding made gemv compute-bound, and Q6_K output heads; other types are as fast or faster in gemv.
 static bool gemv_v_ok(const GpuWeight& w) {
   // (measured per type with bench/gemv_bench on the regrouped GPU forms; IQ3_S stays faster in gemv)
-  return (w.type == GGML_IQ4_XS || w.type == GGML_Q4_0 || w.type == GGML_IQ3_XXS || w.type == GGML_IQ2_XXS ||
-                  w.type == GGML_IQ2_XS || w.type == GGML_IQ2_S || w.type == GGML_IQ1_M || w.type == GGML_IQ1_S || w.type == GGML_Q6_K);
+  return (w.type == GGML_IQ4_XS || w.type == GGML_Q4_0 || w.type == GGML_Q5_0X || w.type == GGML_Q6_0 ||
+          w.type == GGML_IQ3_XXS || w.type == GGML_IQ2_XXS || w.type == GGML_IQ2_XS || w.type == GGML_IQ2_S ||
+          w.type == GGML_IQ1_M || w.type == GGML_IQ1_S || w.type == GGML_Q6_K);
   // (Q6_K: every matrix, not only output heads: 27B MTP block FFN 63-67 -> 71-77 GB/s, attn_output 0.41 -> 0.34 ms,
   //  eh_proj 0.78 -> 0.61 ms; tiny matrices equal; 16 Oct)
 }

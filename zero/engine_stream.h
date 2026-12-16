@@ -1191,7 +1191,9 @@
     const GgufTensor& tu = f_.get(p + "ffn_up_shexp.weight");
     const int Fs = hp.n_ff_shexp, NRP = rgu_rows();
     if (tg.type == GGML_Q8_0 && tu.type == GGML_Q8_0 && E % 256 == 0 && tg.nelements() == (uint64_t)Fs * E &&
-        tu.nelements() == (uint64_t)Fs * E && !(w8_resident && !hp.moe)) {
+        tu.nelements() == (uint64_t)Fs * E && !(w8_resident && !hp.moe) &&
+        dense_target_type(p + "ffn_gate_shexp.weight", tg.type) == tg.type &&
+        dense_target_type(p + "ffn_up_shexp.weight", tu.type) == tu.type) {
       // router + shared-expert gate + up rows in one Q8_0 buffer: single tokens run one GEMV over all of them
       // (Layer::rgu); the three matrices are sub-buffers of it (stored once; their offsets are 512-byte aligned)
       const size_t rowb = (size_t)E / 32 * 34, sbr = (size_t)E / 256 * raw_padded_sb_bytes(GGML_Q8_0);
