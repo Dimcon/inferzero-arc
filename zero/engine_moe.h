@@ -42,20 +42,31 @@
       });
       rmsnorm_quant(x_, 0, L.ffn_norm2, E, Mp, T, 1);
     } else if (L.router_bf16) {  // (Flash Next's precise mode: the router in f32 on the mixer's f32 block input, hco_)
-      // (prompt chunks: 4 rows x 4 tokens per sub-group, 4K prompt 744 -> 229 ms; single tokens one row each, enough
-      //  sub-groups to keep the reads going: 4 rows gave only 68 of them)
-      // (the f32 strategy's gemv_bf16 at any rows, zero/gemm/strategies/f32.h)
-      gemm::F32In a;
-      a.in = hco_, a.ld_in = E, a.K = E, a.w = L.router_bf16, a.wtype = L.router_w32 ? (int)GGML_F32 : (int)GGML_BF16;
-      a.N = NR, a.C = rl_, a.ldc = NR, a.T = T, a.Mp = Mp, a.tiles_from = INT_MAX;
-      linear_f32("gemm_router", a);
+      // (prompt chunks > 8: BF16 XMX gemm_router_xmx when ARC_ROUTER_XMX=1; decode <= 8 keeps exact F32/BF16 gemv_bf16)
+      static const int rtx_env = getenv("ARC_ROUTER_XMX") ? (atoi(getenv("ARC_ROUTER_XMX")) != 0 ? 1 : 0) : -1;
+      const bool use_rtx = L.router_xmx && T > 8 && (rtx_env >= 0 ? rtx_env == 1 : zrt::bmg_g21());
+      if (use_rtx) {
+        cl_kernel k = kernel("ops", "-cl-intel-256-GRF-per-thread -DROUTER_XMX", "gemm_router_xmx");
+        int kk = E, nn = NR, lc = NR, mm = T;
+        set_args(k, 0, hco_, kk, kk, L.router_xmx, nn, rl_, lc, mm);
+        size_t gws[2] = {128 * (size_t)((NR + 127) / 128), (size_t)((T + 15) / 16)}, lws[2] = {128, 1};
+        launch_bytes((uint64_t)T * E * 4 + (uint64_t)NR * E * 2 + (uint64_t)T * NR * 4);
+        run("gemm_router", k, 2, gws, lws);
+      } else {
+        gemm::F32In a;
+        a.in = hco_, a.ld_in = E, a.K = E, a.w = L.router_bf16, a.wtype = L.router_w32 ? (int)GGML_F32 : (int)GGML_BF16;
+        a.N = NR, a.C = rl_, a.ldc = NR, a.T = T, a.Mp = Mp, a.tiles_from = INT_MAX;
+        linear_f32("gemm_router", a);
+      }
     } else if (!hp.hc && !hp.ds41) {  // (DeepSeek-V4.1: ds_collapse wrote the input, f32 in hco_ and int8 in aq_)
       rmsnorm_quant(x_, 0, L.post_norm, E, Mp, T, 1);
     }
     // router + shared expert gate/up (prompt chunks fuse silu(gate) * up into the up GEMM); one token: one GEMV
     // over the stacked rows when the layer has them (router logits at rgu_out_[0], gate / up in rgu_gu_)
     // (two passes: no fused epilogue; DeepSeek-V4.1: none either, its SwiGLU is clamped in swiglu_quant)
-    const int fused = cur_T_ > 8 && !q2mm_ && !h8_q2() && !hp.ds41 ? 1 : 0;  // (ARC_H8_Q2: two passes, no fused epilogue)
+    const bool moe_1p = cur_T_ > 8 && ov_1pass_moe_on();
+    const bool dense_1p = cur_T_ > 8 && ov_1pass_dense_on();
+    const int fused = cur_T_ > 8 && (!q2mm_ || dense_1p) && !h8_q2() && !hp.ds41 ? 1 : 0;  // (ARC_H8_Q2: two passes, no fused epilogue)
     cl_mem rl = ink ? ink_rl_ : rl_, gu = big_;
     const int ldl = ink ? hp.n_expert : NR;  // (the router rows' stride: Inkling's f32 logits have no gate column)
     if (g4 || ink) {
@@ -65,10 +76,12 @@
       rl = L.router_bf16 ? rl_ : rgu_out_;
       gu = rgu_gu_;
     } else if (fused) {
+      OV1PassScope ov1p(q2_off_, dense_1p);
       if (!L.router_bf16) linear("gemm_router", L.router, Mp, rl_, NR, 0, 0, true);
       linear("gemm_gate_sh", L.gate_sh, Mp, big_, Fs, 0, 0, true);
       linear("gemm_up_sh", L.up_sh, Mp, big_, Fs, 0, 2, true);
     } else {
+      OV1PassScope ov1p(q2_off_, dense_1p);
       if (!L.router_bf16) linear("gemm_router", L.router, Mp, rl_, NR, 0, 0, true);
       linear("gemm_gate_sh", L.gate_sh, Mp, big_, 2 * Fs, 0, 0, true);
       linear("gemm_up_sh", L.up_sh, Mp, big_, 2 * Fs, Fs, 0, true);
@@ -201,7 +214,7 @@
       //  for the down's min term without s0/s1 DPAS)
       const bool need_msum = ex.q2dn || (ex.rg_down && !cl_.sg8 && moe_msum_on() && msum_ &&
                                          (L.ex_type[2] == GGML_Q4_K || L.ex_type[2] == GGML_Q5_K));
-      cl_kernel k = kernel("moe", defs + (q2_ && q2mm_ ? " -DQ2M=" + std::to_string(q2m_hq_) + " -DQ2MS=" + std::to_string(q2m_sc_ / 4)
+      cl_kernel k = kernel("moe", defs + (q2_ && q2mm_ && !moe_1p ? " -DQ2M=" + std::to_string(q2m_hq_) + " -DQ2MS=" + std::to_string(q2m_sc_ / 4)
                                              : std::string()) +
                                       (need_msum ? " -DMSUM=" + std::to_string((size_t)slots_ * (Fp / 16)) : std::string()),
                        "moe_quant");
@@ -460,7 +473,10 @@
       size_t gws[2] = {256, (size_t)Mp}, lws[2] = {256, 1};
       if (wide_rows(T)) run_rows_wide("swiglu_quant", k_swiglu_, Fs, T);
       else run("swiglu_quant", k_swiglu_, 2, gws, lws);
-      linear("gemm_down_sh", L.down_sh, Mp, msh_, E, 0, 0, true);
+      {
+        OV1PassScope ov1p(q2_off_, dense_1p);
+        linear("gemm_down_sh", L.down_sh, Mp, msh_, E, 0, 0, true);
+      }
     }
     experts("moe_down", ep, ex.dn, [&] {
       if (ex.dn == gemm::Route::ExpertRg) {

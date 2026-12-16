@@ -11,6 +11,7 @@
     linear_f32("gemm_ab", a);
   }
   void layer_gdn(Layer& L, int T, int Mp) {
+    const OV1PassScope ov1p(q2_off_, T > 8 && ov_1pass_dense_on());
     const int E = hp.n_embd, C = hp.conv_dim(), nv = hp.ssm_nv, nk = hp.ssm_nk, Di = hp.ssm_d_inner;
     float eps = hp.eps;
     const int a_in = act32_for(false);
@@ -177,6 +178,7 @@
   // Returns whether the attention must use the masks (else it is dense, as while every block is selected).
   bool qsa_prepare(Layer& L, int T, int Mp, int a_in) {
     if (hp.qsa_off) return false;  // (Flash Next with full attention: dense, see engine_setup.h)
+    const OV1PassScope ov1p(q2_off_, T > 8 && ov_1pass_dense_on());
     const int ldx = (1 + hp.qsa_heads) * hp.qsa_dim;
     linear("qsa_ix", L.ix, Mp, qsa_ixo_, ldx, 0, 0, a_in);
     if (spec_) CL_CHECK(clEnqueueCopyBuffer(cl_.queue, qsa_ixo_, L.ixsv, 0, 0, (size_t)T * ldx * 4, 0, nullptr, nullptr));
@@ -283,10 +285,20 @@
       // (ARC_QSA_RT: query rows per qsa_score_rt work-group, each block's keys read once for them; 1 = qsa_score,
       //  one row per work-group. Flash Next 32K prompt: qsa_score 13.8 -> 2.4 s, 131-146 -> 153-154 tok/s, the same
       //  logits)
+      static const int qsa_xmx_env = getenv("ARC_QSA_XMX") ? (atoi(getenv("ARC_QSA_XMX")) != 0 ? 1 : 0) : -1;
+      const bool use_qsa_xmx = cl_.xmx && !cl_.sg8 && H == 4 && D == 128 && R >= 16 &&
+                               (qsa_xmx_env >= 0 ? qsa_xmx_env == 1 : zrt::bmg_g21());
       static const int qrt_env = getenv("ARC_QSA_RT") ? std::max(1, atoi(getenv("ARC_QSA_RT"))) : 8;
       // (its local q block, qrt x heads x 128 floats, within 32 KB: Xe-LPG has 64 KB of local memory in all)
       const int qrt = std::min(qrt_env, std::max(1, 32768 / (H * hp.qsa_dim * 4)));
-      if (qrt > 1) {
+      if (use_qsa_xmx) {
+        cl_kernel k = kernel("ops", "-cl-intel-256-GRF-per-thread " + defs + " -DQD=" + std::to_string(D) + " -DQSA_XMX",
+                             "qsa_score_xmx");
+        int RR = R;
+        set_args(k, 0, qsa_qx_, L.pk, rr, p0, RR, qsa_sc_, lds);
+        size_t gws[2] = {64 * (size_t)((lds + 63) / 64), (size_t)((R + 31) / 32)}, lws[2] = {64, 1};
+        run("qsa_score", k, 2, gws, lws);
+      } else if (qrt > 1) {
         cl_kernel k = kernel("ops", defs + " -DQRT=" + std::to_string(qrt), "qsa_score_rt");
         int RR = R;
         set_args(k, 0, qsa_qx_, L.pk, rr, p0, RR, qsa_sc_, lds);
@@ -330,10 +342,24 @@
     const std::string q = " -DQSA -DQR=" + std::to_string(QR) + v4r_opt();  // (ARC_KV_V4R: both kernels read V)
     int qmw = qsa_mask_words(ctx);
     if (T > 8) {
-      cl_kernel k = attn_q8_kernel([&](int tpw) {
+      auto att_opts = [&](int tpw) {
         return "-cl-intel-256-GRF-per-thread -DHPG=" + std::to_string(hpg) + " -DHS=" + std::to_string(attn_hs()) +
                " -DTPW=" + std::to_string(tpw) + sb_opt(256) + q;
-      });
+      };
+      cl_kernel k = nullptr;
+      if (attn_q8x_on_) {
+        const std::string qk4 = !hp.gemma && attn_plan().k4 ? " -DQ8_K4" : "";
+        const std::string xopt = qk4 + " -DATTN_XMX" + (attn_xemu() ? " -DATTN_XMX_EMU" : "");
+        k = kernel("attnx", att_opts(attn_tpw()) + xopt, "attn_q8");
+        uint32_t lim = 0;
+        if (!kernel_group_fits(k, (uint32_t)attn_lsz(), &lim)) {
+          attn_wg_drop(("tpw=" + std::to_string(attn_tpw())).c_str(), "attn_q8", attn_lsz(), lim);
+          attn_plan_.tpw = 32 / attn_nsp();
+          k = kernel("attnx", att_opts(attn_tpw()) + xopt, "attn_q8");
+        }
+      } else {
+        k = attn_q8_kernel(att_opts);
+      }
       int p0 = pos0, cx = ctx, nn = nh, TT = T, win = 0, nlo = -1, nhi = -1;
       set_args(k, 0, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, cx, nn, p0, TT, o_, win, nlo, nhi, qsa_mask_, qmw);
       const int tpw = attn_tpw(), lsz = attn_lsz();  // (the attention plan's: zero/gemm/attn_plan.h)
@@ -691,6 +717,7 @@
   }
   void layer_attn(Layer& L, int T, int Mp) {
     if (hp.qwen3) return layer_qwen3_attn(L, T, Mp);
+    const OV1PassScope ov1p(q2_off_, T > 8 && ov_1pass_dense_on());
     const int E = hp.n_embd, nh = hp.n_head, nkv = hp.n_head_kv, hd = hp.head_dim;
     const int ldq = nh * hd * 2 + 2 * nkv * hd;
     const int a_in = act32_for(false);
@@ -826,10 +853,12 @@
 
   void layer_ffn(Layer& L, int T, int Mp) {
     if (npu_ffn(L, T, Mp)) return;  // (ARC_NPU=1: a share of gate / up on the NPU, zero/npu/engine_npu.h)
+    const bool dense_1p = cur_T_ > 8 && ov_1pass_dense_on();
+    const OV1PassScope ov1p(q2_off_, dense_1p);
     const int E = hp.n_embd, F = hp.n_ff;
     const int a_in = act32_for(false);
     // prompt chunks: the up GEMM applies silu(gate) * up in its epilogue (no split-K for K = n_embd <= 8192)
-    const int fused = cur_T_ > 8 && E <= 8192 && !q2mm_ && !h8_q2() && L.up.N ? 1 : 0;  // (two passes: no fused epilogue)
+    const int fused = cur_T_ > 8 && E <= 8192 && (!q2mm_ || dense_1p) && !h8_q2() && L.up.N ? 1 : 0;  // (two passes: no fused epilogue)
     if (!fused) rmsnorm_quant(x_, 0, L.post_norm, E, Mp, T, a_in);
     if (!L.up.N) {  // (gate and up stacked, rows [gate | up] as below: one matmul; Qwen3 dense, see load_weights)
       linear("gemm_gateup", L.gate, Mp, big_, 2 * F, 0, 0, a_in);

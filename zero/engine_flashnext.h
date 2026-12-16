@@ -448,7 +448,7 @@
   void ple_rows(const int* tokens, int T, int p0, int p1, int r0) {
     const int nh = (hp.ple_ng - 1) * hp.ple_per, dim = hp.ple_dim, E = hp.n_embd;
     const std::vector<const uint8_t*> a = ple_addr(tokens, T, p0, p1);
-    plat::prefetch_rows(a, ple_table_->nbytes / ple_table_->dims[1]);
+    if (!tp_on() || opt.tp_rank == 0) plat::prefetch_rows(a, ple_table_->nbytes / ple_table_->dims[1]);
 #pragma omp parallel for if (T > 16)
     for (int t = 0; t < T; ++t)
       for (int h = 0; h < nh; ++h)
@@ -458,7 +458,7 @@
   // works on the tokens before: forward's next chunk or segment then finds them in memory
   std::future<void> ple_ahead_;
   void ple_read_ahead(const int* tokens, int T) {
-    if (!has_ple() || T <= 0) return;
+    if (!has_ple() || T <= 0 || (tp_on() && opt.tp_rank > 0)) return;
     try {
       ple_ahead_ = std::async(std::launch::async, [this, tk = std::vector<int>(tokens - 2, tokens + T), T] {
         plat::prefetch_rows(ple_addr(tk.data() + 2, T, tk[1], tk[0]), ple_table_->nbytes / ple_table_->dims[1]);

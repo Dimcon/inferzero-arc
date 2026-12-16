@@ -372,7 +372,7 @@ struct ExpertStore {
   // Spec 0003 REQ-2 (Track B): optional versioned sidecar repacking of routed K-quant experts into XMX-native
   // single-pass per-32 symmetric layouts (Q6_K -> Q6_0 208B, Q5_K -> Q5_0 176B, Q4_K -> Q4_0 144B). Always isolated
   // from the default .experts file via fp_extra; source GGUF is never modified.
-  bool repack_q4k = false, repack_q5k = false, repack_q6k = false;
+  bool repack_q4k = false, repack_q5k = false, repack_q6k = false, repack_iq4xs = false;
   // (2026-12-04: a layout other than the model file's default, in the fingerprint when set, so that it gets a file of
   //  its own instead of rewriting the default's: Qwen4 with its MTP head from another file, whose layer is then not in
   //  the expert file. Empty for every other model: their files keep their names)
@@ -383,6 +383,7 @@ struct ExpertStore {
     if (repack_q6k && t == GGML_Q6_K) return (uint32_t)GGML_Q6_0;
     if (repack_q5k && t == GGML_Q5_K) return (uint32_t)GGML_Q5_0X;
     if (repack_q4k && t == GGML_Q4_K) return (uint32_t)GGML_Q4_0;
+    if (repack_iq4xs && t == GGML_IQ4_XS) return (uint32_t)GGML_Q4_0;
     return t;
   }
   // Disk-headroom safety pre-check for auto-enabled sidecar repacking (Spec 0003): returns true if a valid matching

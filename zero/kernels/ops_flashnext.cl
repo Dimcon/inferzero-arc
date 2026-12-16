@@ -1493,3 +1493,148 @@ __kernel void hc_up1(HC_RES_T res, int r0, __global const float* w, __global con
 }
 #undef HC_UP_CPS
 #undef HC_UP_LS
+
+// Spec 0004 Wave 1: BF16 XMX router GEMM and QSA score kernels (BMG-G21 / 16-lane XMX).
+#if defined(ROUTER_XMX) || defined(QSA_XMX)
+static inline ushort ov_f32_bf16_rte(float x) {
+  uint u = as_uint(x);
+  u += 0x7fffu + ((u >> 16) & 1u);
+  return (ushort)(u >> 16);
+}
+#endif
+
+#ifdef ROUTER_XMX
+// Wx layout: [NR/16][K/16][u=0..7][lane=0..15] where u packs k=(2*u, 2*u+1) as BF16 in lower/upper 16 bits.
+// Work-group: local (128, 1) = 8 sub-groups (2 along M x 4 along N), 16 tokens x 128 outputs per WG.
+// grid: (128 * ceil(N / 128), ceil(M / 16))
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void gemm_router_xmx(__global const float* x, int ld_in, int K, __global const uint* wx, int N,
+                              __global float* C, int ldc, int M) {
+  const int lid = get_local_id(0), sg = lid >> 4, lane = lid & 15;
+  const int sg_m = sg >> 2, sg_n = sg & 3;
+  const int m0 = (int)get_group_id(1) * 16 + sg_m * 8;
+  const int nb0 = (int)get_group_id(0) * 8 + sg_n * 2;
+  const int nb1 = nb0 + 1;
+  const int nkb = K >> 4;
+  __local ushort xs[2][16][18];
+  float8 acc0 = (float8)0.0f, acc1 = (float8)0.0f;
+  const int gr = (int)get_group_id(1) * 16 + (lid >> 3);
+  const int ks = (lid & 7) << 2;
+  const int slot = ks >> 4, kloc = ks & 15;
+  const bool row_ok = gr < M;
+  const bool n0_ok = (nb0 * 16) < N, n1_ok = (nb1 * 16) < N;
+  for (int kb = 0; kb < nkb; kb += 2) {
+    float4 xf = row_ok ? vload4(0, x + (size_t)gr * ld_in + kb * 16 + ks) : (float4)0.0f;
+    xs[slot][lid >> 3][kloc + 0] = ov_f32_bf16_rte(xf.s0);
+    xs[slot][lid >> 3][kloc + 1] = ov_f32_bf16_rte(xf.s1);
+    xs[slot][lid >> 3][kloc + 2] = ov_f32_bf16_rte(xf.s2);
+    xs[slot][lid >> 3][kloc + 3] = ov_f32_bf16_rte(xf.s3);
+    barrier(CLK_LOCAL_MEM_FENCE);
+#pragma unroll
+    for (int sub = 0; sub < 2; ++sub) {
+      __local const ushort* xp = &xs[sub][sg_m * 8][lane];
+      const short8 a = as_short8((ushort8)(xp[0 * 18], xp[1 * 18], xp[2 * 18], xp[3 * 18],
+                                           xp[4 * 18], xp[5 * 18], xp[6 * 18], xp[7 * 18]));
+      if (n0_ok) {
+        const int8 b0 = as_int8(intel_sub_group_block_read8(wx + ((size_t)nb0 * nkb + kb + sub) * 128));
+        acc0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a, b0, acc0);
+      }
+      if (n1_ok) {
+        const int8 b1 = as_int8(intel_sub_group_block_read8(wx + ((size_t)nb1 * nkb + kb + sub) * 128));
+        acc1 = intel_sub_group_bf16_bf16_matrix_mad_k16(a, b1, acc1);
+      }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+  }
+  const int n0 = nb0 * 16 + lane, n1 = nb1 * 16 + lane;
+#define RX_ST(r, comp) \
+  if (m0 + (r) < M) { \
+    __global float* dst = C + (size_t)(m0 + (r)) * ldc; \
+    if (n0 < N) dst[n0] = acc0.comp; \
+    if (n1 < N) dst[n1] = acc1.comp; \
+  }
+  RX_ST(0, s0) RX_ST(1, s1) RX_ST(2, s2) RX_ST(3, s3)
+  RX_ST(4, s4) RX_ST(5, s5) RX_ST(6, s6) RX_ST(7, s7)
+#undef RX_ST
+}
+#endif
+
+#ifdef QSA_XMX
+#if QH == 4 && QD == 128
+// 32 query rows (4 sub-groups x 8 rows) x 64 key blocks (4 tiles x 16) per WG.
+// grid: (64 * ceil(lds / 64), ceil(R / 32)), local: (64, 1)
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void qsa_score_xmx(__global const float* qx, __global const float* pk, int r0, int pos0, int R,
+                            __global float* sc, int lds) {
+  const int lid = get_local_id(0), sg = lid >> 4, lane = lid & 15;
+  const int wg_row0 = (int)get_group_id(1) * 32;
+  const int i0 = wg_row0 + sg * 8;
+  short8 qa[4][8];
+#pragma unroll
+  for (int hh = 0; hh < 4; ++hh) {
+#pragma unroll
+    for (int kb = 0; kb < 8; ++kb) {
+      ushort v[8];
+#pragma unroll
+      for (int r = 0; r < 8; ++r) {
+        const int row = i0 + r;
+        const float val = row < R ? qx[((size_t)(r0 + row) * 4 + hh) * 128 + kb * 16 + lane] : 0.0f;
+        v[r] = ov_f32_bf16_rte(val);
+      }
+      qa[hh][kb] = as_short8((ushort8)(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]));
+    }
+  }
+  const int max_row = min(R - 1, wg_row0 + 31);
+  const int max_nv = (pos0 + r0 + max_row + 1) / QR;
+  const float scale = rsqrt(128.0f);
+  __local uint pb[8][8][16];
+  for (int bt = 0; bt < 4; ++bt) {
+    const int b0 = (int)get_group_id(0) * 64 + bt * 16;
+    if (b0 >= lds) break;
+    const int b = b0 + lane;
+    if (b0 >= max_nv) {
+      if (b < lds) {
+        for (int r = 0; r < 8; ++r)
+          if (i0 + r < R) sc[(size_t)(i0 + r) * lds + b] = -1.0f;
+      }
+      continue;
+    }
+    for (int t = 0; t < 4; ++t) {
+      const int kl = 4 * t + sg;
+      const int gk = min(b0 + kl, lds - 1);
+      __global const float* kp = pk + (size_t)gk * 128 + lane * 8;
+      const float4 f0 = vload4(0, kp);
+      const float4 f1 = vload4(1, kp);
+      const int kb = lane >> 1;
+      const int u0 = (lane & 1) * 4;
+      pb[kb][u0 + 0][kl] = (uint)ov_f32_bf16_rte(f0.s0) | ((uint)ov_f32_bf16_rte(f0.s1) << 16);
+      pb[kb][u0 + 1][kl] = (uint)ov_f32_bf16_rte(f0.s2) | ((uint)ov_f32_bf16_rte(f0.s3) << 16);
+      pb[kb][u0 + 2][kl] = (uint)ov_f32_bf16_rte(f1.s0) | ((uint)ov_f32_bf16_rte(f1.s1) << 16);
+      pb[kb][u0 + 3][kl] = (uint)ov_f32_bf16_rte(f1.s2) | ((uint)ov_f32_bf16_rte(f1.s3) << 16);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float8 d0 = (float8)0.0f, d1 = (float8)0.0f, d2 = (float8)0.0f, d3 = (float8)0.0f;
+#pragma unroll
+    for (int kb = 0; kb < 8; ++kb) {
+      const int8 B = as_int8(intel_sub_group_block_read8(&pb[kb][0][0]));
+      d0 = intel_sub_group_bf16_bf16_matrix_mad_k16(qa[0][kb], B, d0);
+      d1 = intel_sub_group_bf16_bf16_matrix_mad_k16(qa[1][kb], B, d1);
+      d2 = intel_sub_group_bf16_bf16_matrix_mad_k16(qa[2][kb], B, d2);
+      d3 = intel_sub_group_bf16_bf16_matrix_mad_k16(qa[3][kb], B, d3);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (b < lds) {
+#define QSA_WR(r, comp) \
+      if (i0 + (r) < R) { \
+        const int nv = (pos0 + r0 + i0 + (r) + 1) / QR; \
+        sc[(size_t)(i0 + (r)) * lds + b] = b < nv ? scale * (fmax(d0.comp, 0.0f) + fmax(d1.comp, 0.0f) + \
+                                                             fmax(d2.comp, 0.0f) + fmax(d3.comp, 0.0f)) : -1.0f; \
+      }
+      QSA_WR(0, s0) QSA_WR(1, s1) QSA_WR(2, s2) QSA_WR(3, s3)
+      QSA_WR(4, s4) QSA_WR(5, s5) QSA_WR(6, s6) QSA_WR(7, s7)
+#undef QSA_WR
+    }
+  }
+}
+#endif
+#endif

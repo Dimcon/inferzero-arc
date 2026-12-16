@@ -711,8 +711,10 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     adopt_mtp_file();  // (Flash Next's MTP head in a file of its own: before anything keeps a pointer into f_)
     load_hparams();
     if (opt.no_weights && (hp.moe || hp.n_expert > 0)) opt.no_weights = false;  // (gemm_check's expert checks read the layers' own router and shared expert)
-    // Flash Next precision includes attention: per-row int8 Q/K/V can amplify small errors through routing.
-    if (hp.hc && (fn_precise() || fn_kv16())) opt.attn_int8 = false;
+    // Flash Next precision includes attention by default; ARC_KV_Q8=1 (default on BMG-G21) decouples INT8 KV + XMX attention.
+    static const int kv_q8_env = getenv("ARC_KV_Q8") ? (atoi(getenv("ARC_KV_Q8")) != 0 ? 1 : 0) : -1;
+    const bool kv_q8 = kv_q8_env >= 0 ? kv_q8_env == 1 : zrt::bmg_g21();
+    if (hp.hc && (fn_kv16() || (fn_precise() && !kv_q8))) opt.attn_int8 = false;
     // (Flash Next only: a qwen35 head borrowed from the base model, PR #68, has no QSA)
     // (mtp_own_: the model's own metadata already gave layer n_layer its ratio, load_hparams)
     if (mtp_ext_ && !mtp_own_ && mtp_file_->get_str("general.architecture") == "qwen4exp") {  // (its layer, il = n_layer: full attention, QSA with the file's compress ratio)
@@ -2039,6 +2041,21 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
   size_t q2m_hq_ = 0, q2m_sc_ = 0;  // (the experts' down input: residual offsets in mhq_ / mhsc_, bytes)
   bool q2_off_ = false;
   bool q2_nocap_ = false;  // (the output head's two passes run without their softcap epilogue)
+  // Spec 0004 Wave 1: 1-pass INT8 XMX prefill (T > 8). Decode (T <= 8) keeps full 2-pass precision.
+  static bool ov_1pass_dense_on() {
+    static const int e = getenv("ARC_OV_1PASS_DENSE") ? (atoi(getenv("ARC_OV_1PASS_DENSE")) != 0 ? 1 : 0) : -1;
+    return e >= 0 ? e == 1 : zrt::bmg_g21();
+  }
+  static bool ov_1pass_moe_on() {
+    static const int e = getenv("ARC_OV_1PASS_MOE") ? (atoi(getenv("ARC_OV_1PASS_MOE")) != 0 ? 1 : 0) : -1;
+    return e >= 0 ? e == 1 : zrt::bmg_g21();
+  }
+  struct OV1PassScope {
+    bool& flag;
+    bool prev;
+    OV1PassScope(bool& f, bool en) : flag(f), prev(f) { if (en) flag = true; }
+    ~OV1PassScope() { flag = prev; }
+  };
   cl_mem fa_part_ = nullptr;  // (attn_fa_g -DFA_SPLIT partials: 8 rows x heads x 64 splits x (head dim + 2) floats)
   cl_mem fa_cnt_ = nullptr;   // (attn_fa -DFA_FCOMB: the splits finished per row and head group, back to 0 after each)
   bool q2_fuse_ = false, q2_fused_ = false;  // (matmul -> matmul1: run the fused two-pass GEMV; it ran)

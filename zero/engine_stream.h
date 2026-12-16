@@ -18,23 +18,30 @@
   // Spec 0003 REQ-2 (Track B): versioned XMX-native sidecar repacking (ARC_MOE_REPACK=0/1; default 1 on BMG-G21 with
   // automatic >= need + 5 GiB disk-headroom fallback to 0 so tight drives are never filled).
   // Per-type toggles when ARC_MOE_REPACK=1: Q6_K -> Q6_0 (default 1), Q5_K -> Q5_0X (default 1), Q4_K -> Q4_0 (default 1).
-  static bool moe_repack_cfg(bool& q4, bool& q5, bool& q6) {
+  static bool moe_repack_cfg(bool& q4, bool& q5, bool& q6, bool& iq4) {
     static const int on_e = getenv("ARC_MOE_REPACK") ? (atoi(getenv("ARC_MOE_REPACK")) != 0 ? 1 : 0) : -1;
     const bool on = on_e >= 0 ? on_e == 1 : zrt::bmg_g21();
     static const bool r6 = !getenv("ARC_MOE_REPACK_Q6K") || atoi(getenv("ARC_MOE_REPACK_Q6K")) != 0;
     static const bool r5 = !getenv("ARC_MOE_REPACK_Q5K") || atoi(getenv("ARC_MOE_REPACK_Q5K")) != 0;
     static const bool r4 = !getenv("ARC_MOE_REPACK_Q4K") || atoi(getenv("ARC_MOE_REPACK_Q4K")) != 0;
+    static const bool riq4 = !getenv("ARC_MOE_REPACK_IQ4XS") || atoi(getenv("ARC_MOE_REPACK_IQ4XS")) != 0;
     q4 = on && r4;
     q5 = on && r5;
     q6 = on && r6;
-    return q4 || q5 || q6;
+    iq4 = on && riq4;
+    return q4 || q5 || q6 || iq4;
+  }
+  static bool moe_repack_cfg(bool& q4, bool& q5, bool& q6) {
+    bool iq4 = false;
+    return moe_repack_cfg(q4, q5, q6, iq4);
   }
   static uint32_t moe_repack_type(uint32_t t) {
-    bool q4 = false, q5 = false, q6 = false;
-    if (!moe_repack_cfg(q4, q5, q6)) return t;
+    bool q4 = false, q5 = false, q6 = false, iq4 = false;
+    if (!moe_repack_cfg(q4, q5, q6, iq4)) return t;
     if (q6 && t == GGML_Q6_K) return (uint32_t)GGML_Q6_0;
     if (q5 && t == GGML_Q5_K) return (uint32_t)GGML_Q5_0X;
     if (q4 && t == GGML_Q4_K) return (uint32_t)GGML_Q4_0;
+    if (iq4 && t == GGML_IQ4_XS) return (uint32_t)GGML_Q4_0;
     return t;
   }
   void open_experts() {
@@ -65,28 +72,43 @@
     // (Spec 0003 REQ-2 Track B: versioned XMX sidecar repack; isolated via fp_extra so default .experts & GGUF stay
     //  untouched. Automatically falls back to ARC_MOE_REPACK=0 if the sidecar does not already exist and the target
     //  filesystem lacks file_bytes + 5 GiB headroom.)
-    bool rq4 = false, rq5 = false, rq6 = false;
-    if (hp.moe_std && !f_.has("inferzero.package") && moe_repack_cfg(rq4, rq5, rq6)) {
+    bool rq4 = false, rq5 = false, rq6 = false, riq4 = false;
+    if (hp.moe_std && !f_.has("inferzero.package") && moe_repack_cfg(rq4, rq5, rq6, riq4)) {
+      bool has_iq4xs = false;
+      if (riq4) {
+        for (const std::string& p : pre) {
+          if (p.empty()) continue;
+          for (const char* n : {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight", "ffn_gate_up_exps.weight"}) {
+            const GgufTensor* t = f_.find(p + n);
+            if (t && t->type == GGML_IQ4_XS) { has_iq4xs = true; break; }
+          }
+          if (has_iq4xs) break;
+        }
+      }
+      riq4 = riq4 && has_iq4xs;
       const std::string prev_fp = xc_->st.fp_extra;
       xc_->st.repack_q4k = rq4;
       xc_->st.repack_q5k = rq5;
       xc_->st.repack_q6k = rq6;
-      const std::string tag = std::string("w4a8_xmx_v1_") + (rq4 ? "4" : "") + (rq5 ? "5x" : "") + (rq6 ? "6" : "");
+      xc_->st.repack_iq4xs = riq4;
+      const std::string tag = std::string("w4a8_xmx_v1_") + (rq4 ? "4" : "") + (rq5 ? "5x" : "") + (rq6 ? "6" : "") +
+                              (riq4 ? "_iq4" : "");
       if (!xc_->st.fp_extra.empty()) xc_->st.fp_extra += "|";
       xc_->st.fp_extra += tag;
       uint64_t need_b = 0, avail_b = 0;
       std::string cand_path;
       constexpr uint64_t kHeadroom = 5ull << 30;  // 5 GiB safety floor
       if (!xc_->st.can_open_or_build(f_, path_, pre, hp.n_expert, kHeadroom, &need_b, &avail_b, &cand_path)) {
-        xc_->st.repack_q4k = xc_->st.repack_q5k = xc_->st.repack_q6k = false;
+        xc_->st.repack_q4k = xc_->st.repack_q5k = xc_->st.repack_q6k = xc_->st.repack_iq4xs = false;
         xc_->st.fp_extra = prev_fp;
         if (!tp_on() || opt.tp_rank == 0)
           zlog::eprintf("inferzero: ARC_MOE_REPACK auto-fallback to 0: %s needs %.1f GiB + 5.0 GiB headroom, only "
                         "%.1f GiB free (set ARC_DATA_DIR to a drive with more space)\n",
                         cand_path.c_str(), need_b / 1073741824.0, avail_b / 1073741824.0);
       } else if (!tp_on() || opt.tp_rank == 0) {
-        zlog::eprintf("inferzero: ARC_MOE_REPACK=1: versioned XMX sidecar (%s%s%s, fp_extra=%s)\n",
-                      rq4 ? "Q4_K->Q4_0 " : "", rq5 ? "Q5_K->Q5_0X " : "", rq6 ? "Q6_K->Q6_0" : "", tag.c_str());
+        zlog::eprintf("inferzero: ARC_MOE_REPACK=1: versioned XMX sidecar (%s%s%s%s, fp_extra=%s)\n",
+                      rq4 ? "Q4_K->Q4_0 " : "", rq5 ? "Q5_K->Q5_0X " : "", rq6 ? "Q6_K->Q6_0" : "",
+                      riq4 ? " IQ4_XS->Q4_0" : "", tag.c_str());
       }
     }
     xc_->st.open_or_build(f_, path_, pre, hp.n_expert);
@@ -1143,6 +1165,27 @@
         bf[i] = (uint16_t)(u >> 16);
       }
       L.router_bf16 = buf(bf.size() * 2, bf.data());
+    }
+    if (((hp.hc && (fn_precise() || rt32)) || hp.ds41) && cl_.xmx && !cl_.sg8 && NR % 16 == 0 && E % 32 == 0) {
+      auto to_bf16 = [](float x) -> uint16_t {
+        uint32_t u;
+        memcpy(&u, &x, 4);
+        if ((u & 0x7fffffffu) > 0x7f800000u) return (uint16_t)(u >> 16) | 0x0040u;
+        u += 0x7fffu + ((u >> 16) & 1u);
+        return (uint16_t)(u >> 16);
+      };
+      const int nnb = NR / 16, nkb = E / 16;
+      std::vector<uint32_t> rx((size_t)nnb * nkb * 128, 0);
+      for (int nb = 0; nb < nnb; ++nb)
+        for (int kb = 0; kb < nkb; ++kb)
+          for (int u = 0; u < 8; ++u)
+            for (int lane = 0; lane < 16; ++lane) {
+              const size_t row = (size_t)nb * 16 + lane;
+              const size_t k0 = (size_t)kb * 16 + u * 2;
+              rx[((size_t)nb * nkb + kb) * 128 + u * 16 + lane] =
+                  (uint32_t)to_bf16(v[row * E + k0]) | ((uint32_t)to_bf16(v[row * E + k0 + 1]) << 16);
+            }
+      L.router_xmx = buf(rx.size() * 4, rx.data());
     }
     const GgufTensor& tg = f_.get(p + "ffn_gate_shexp.weight");
     const GgufTensor& tu = f_.get(p + "ffn_up_shexp.weight");

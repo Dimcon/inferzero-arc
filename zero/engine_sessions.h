@@ -161,6 +161,7 @@
     int kv_src = -1;            // shared KV: the layer whose cache this layer reads (no K/V of its own)
     bool i8 = true;             // Gemma 4: keeps the int8 K / V copy (only the layers the drafter reads)
     cl_mem router_bf16 = nullptr;  // Flash Next precise: the router rows in BF16 (read by gemv_bf16 with f32 inputs)
+    cl_mem router_xmx = nullptr;   // Spec 0004 Wave 1: BF16 XMX packed [NR/16][K/16][8 u][16 lanes] router weights
     bool router_w32 = false;       // (Qwen4: router_bf16 holds the file's F32 rows; gemv_bf16 -DW_F32)
     // Gemma 4 with experts: the dense FFN's output norm, the experts' input norm and output norm, the router's input
     // norm weights (its scale / sqrt(E)), the scale of each expert

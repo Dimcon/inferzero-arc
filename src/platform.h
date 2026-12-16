@@ -594,7 +594,30 @@ inline void prefetch_rows(const std::vector<const uint8_t*>& rows, size_t n) {
   for (const uint8_t* r : rows) e.push_back({(void*)r, n});
   if (!e.empty()) PrefetchVirtualMemory(GetCurrentProcess(), e.size(), e.data(), 0);
 #else
-  for (const uint8_t* r : rows) prefetch_mapped(r, n);
+  static const bool pf_on = !getenv("ARC_PLE_PREFETCH") || atoi(getenv("ARC_PLE_PREFETCH")) != 0;
+  if (!pf_on || rows.empty() || !n) return;
+  constexpr uintptr_t pg = 4096;
+  std::vector<std::pair<uintptr_t, uintptr_t>> spans;
+  spans.reserve(rows.size());
+  for (const uint8_t* r : rows) {
+    if (!r) continue;
+    const uintptr_t a = (uintptr_t)r & ~(pg - 1);
+    const uintptr_t b = (((uintptr_t)r + n + pg - 1) & ~(pg - 1));
+    spans.emplace_back(a, b);
+  }
+  if (spans.empty()) return;
+  std::sort(spans.begin(), spans.end());
+  uintptr_t cur_a = spans[0].first, cur_b = spans[0].second;
+  for (size_t i = 1; i < spans.size(); ++i) {
+    if (spans[i].first <= cur_b) {
+      if (spans[i].second > cur_b) cur_b = spans[i].second;
+    } else {
+      madvise((void*)cur_a, cur_b - cur_a, MADV_WILLNEED);
+      cur_a = spans[i].first;
+      cur_b = spans[i].second;
+    }
+  }
+  madvise((void*)cur_a, cur_b - cur_a, MADV_WILLNEED);
 #endif
 }
 // [p, p + n) of a mapped file is read a few rows here and there: a fault reads its page alone (Linux; Windows' faults
