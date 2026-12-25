@@ -217,8 +217,8 @@ gemm::Plan plan_dense(const GpuWeight& w, int Mp, int acc, bool act32) const {
   } else if (cur_T_ == 1) {
     p.route = gemm::Route::Gemv, p.why = "one token";
     plan_gemv(w, p.gemv);
-  } else if (cur_T_ > 1 && cur_T_ <= 8) {
-    p.route = gemm::Route::GemvMt, p.why = "2-8 rows";
+  } else if (cur_T_ > 1 && cur_T_ <= 16) {
+    p.route = gemm::Route::GemvMt, p.why = "2-16 rows";
     plan_gemv_mt(w, acc, p.mt);
   } else if (h8_takes(w, Mp)) {
     p.route = gemm::Route::H8, p.why = "h8_takes";

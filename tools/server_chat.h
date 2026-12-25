@@ -365,7 +365,6 @@
     const std::string req_n = std::to_string(++counter_);  // (this request's number: its id and its tool calls' ids)
     const std::string id = "chatcmpl-arc" + req_n;
     const long long created = (long long)time(nullptr);
-    if (stream) rs.sse_begin();
 
     // ---- prompt processing (with prefix reuse)
     const auto t_prompt = clk::now();
@@ -391,6 +390,9 @@
       eng_.drop_host_snapshot();
       cached_.clear();
     }
+    if (!ensure_kv_pool(my_slot, (int)P.size()))
+      return rs.send(503, "application/json", err("shared KV pool exhausted by active requests").dump());
+    if (stream) rs.sse_begin();
     cur_saved_ = false;
     // start of the last turn header "<|im_start|>assistant\n" (Gemma: "<|turn>model\n"). The next request of the
     // conversation diverges after it (the reply as the template renders it) or, after an aborted or failed reply that
@@ -838,7 +840,7 @@
     // anything else reads the full row from the GPU (full_logits). Not with logprobs, nor with --slots (a batched
     // step's rows are read whole); ARC_LOGITS_FULL=1: never. The drafts' acceptance compares tokens only (a draft is
     // kept when it is the token drawn), so verify rows are compacted too.
-    const bool compact = eng_.compact_ok() && !want_lp && slots_.size() <= 1;
+    const bool compact = eng_.compact_ok() && !want_lp;
     std::vector<Engine::CompactRow> crows;  // (the last step's rows, compacted)
     int crow = -1;                          // (the row of crows that is this token's; -1: `logits` holds it)
     Sampler::SparseRow sp_row;

@@ -27,7 +27,7 @@
         // (prompt chunks: 4 rows x 4 tokens per sub-group, gemv_bf16 -DW_F32; single tokens as before)
         static const bool g4_rt = !getenv("ARC_G4_RTILE") || atoi(getenv("ARC_G4_RTILE")) != 0;
         int K = E, N = NR, ld = NR;  // (all the padded rows: the logit past the experts stays 0, not stale)
-        if (g4_rt && T > 8) {
+        if (g4_rt && T > 16) {
           cl_kernel k = kernel("ops", "-DW_F32 -DRT=4 -DTT=4", "gemv_bf16");
           int nt = T;
           set_args(k, 0, gmoe_, K, L.router_f32, N, nt, rl_, ld);
@@ -42,9 +42,9 @@
       });
       rmsnorm_quant(x_, 0, L.ffn_norm2, E, Mp, T, 1);
     } else if (L.router_bf16) {  // (Flash Next's precise mode: the router in f32 on the mixer's f32 block input, hco_)
-      // (prompt chunks > 8: BF16 XMX gemm_router_xmx when ARC_ROUTER_XMX=1; decode <= 8 keeps exact F32/BF16 gemv_bf16)
+      // (prompt chunks > 16: BF16 XMX gemm_router_xmx when ARC_ROUTER_XMX=1; decode <= 16 keeps exact F32/BF16 gemv_bf16)
       static const int rtx_env = getenv("ARC_ROUTER_XMX") ? (atoi(getenv("ARC_ROUTER_XMX")) != 0 ? 1 : 0) : -1;
-      const bool use_rtx = L.router_xmx && T > 8 && (rtx_env >= 0 ? rtx_env == 1 : zrt::bmg_g21());
+      const bool use_rtx = L.router_xmx && T > 16 && (rtx_env >= 0 ? rtx_env == 1 : zrt::bmg_g21());
       if (use_rtx) {
         cl_kernel k = kernel("ops", "-cl-intel-256-GRF-per-thread -DROUTER_XMX", "gemm_router_xmx");
         int kk = E, nn = NR, lc = NR, mm = T;
@@ -64,9 +64,9 @@
     // router + shared expert gate/up (prompt chunks fuse silu(gate) * up into the up GEMM); one token: one GEMV
     // over the stacked rows when the layer has them (router logits at rgu_out_[0], gate / up in rgu_gu_)
     // (two passes: no fused epilogue; DeepSeek-V4.1: none either, its SwiGLU is clamped in swiglu_quant)
-    const bool moe_1p = cur_T_ > 8 && ov_1pass_moe_on();
-    const bool dense_1p = cur_T_ > 8 && ov_1pass_dense_on();
-    const int fused = cur_T_ > 8 && (!q2mm_ || dense_1p) && !h8_q2() && !hp.ds41 ? 1 : 0;  // (ARC_H8_Q2: two passes, no fused epilogue)
+    const bool moe_1p = cur_T_ > 16 && ov_1pass_moe_on();
+    const bool dense_1p = cur_T_ > 16 && ov_1pass_dense_on();
+    const int fused = cur_T_ > 16 && (!q2mm_ || dense_1p) && !h8_q2() && !hp.ds41 ? 1 : 0;  // (ARC_H8_Q2: two passes, no fused epilogue)
     cl_mem rl = ink ? ink_rl_ : rl_, gu = big_;
     const int ldl = ink ? hp.n_expert : NR;  // (the router rows' stride: Inkling's f32 logits have no gate column)
     if (g4 || ink) {
@@ -250,7 +250,7 @@
     const bool xall = xe2_xall();
     // (a pinned layer, the MTP head from a file of its own: every expert resident, its table row fixed, no ensure())
     bool skip_x = xc_ && xc_->pinned(L.il);
-    if (!skip_x && xall && xc_ && T <= 8 && !ex.use_gemm && !ex.use_gemm_gu && hp.moe_std) {
+    if (!skip_x && xall && xc_ && T <= 16 && !ex.use_gemm && !ex.use_gemm_gu && hp.moe_std) {
       // (a token's first MoE layer: the layer index going down, or for Inkling a new forward, since its loop runs
       //  layers 6-17 three times a token; I1.7 step 2)
       if (hp.inkling ? ink_seq_ != ink_seq_xall_ : L.il <= xall_prev_il_) {

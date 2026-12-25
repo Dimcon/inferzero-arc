@@ -82,6 +82,10 @@
       if (sp[i] < -1 || sp[i] > ctx) return false;
     for (int i = 0; i < ns; ++i)
       if (sp[i] >= 0) snap_slot(i);
+    if (kv_paged_on()) {
+      if (kv_free_tokens() < (size_t)spos) return false;
+      kv_pool_ensure(slot_, spos);
+    }
     bool ok = segs_in(state_segs(kl, br, sp), f);
     // (ARC_KV_V4R_WIN: the window is not saved; its tags cleared, so the loaded positions read their 4-bit blocks)
     for (auto& L : layers_) fill(L.vwin, L.vwin ? L.vwin->size : 0);
@@ -358,6 +362,27 @@
     for (size_t i = 0; i < kl.size(); ++i) {
       const KvGeom& k = kl[i];
       const int nbc = k.cap / 16, b0 = br[i].first, n = br[i].second - br[i].first, s0 = b0 % nbc;
+      const bool paged = kv_paged_on();
+      const auto& spg = slot_pages_[slot_];
+      if (paged) {
+        for (int g = 0; g < k.nkv; ++g)
+          for (int t = 0; t < (k.L->i8 ? 4 : 0); ++t) {
+            cl_mem b = t == 0 ? k.L->kq : t == 1 ? k.L->vq : t == 2 ? k.L->ksc : k.L->vsc;
+            const size_t unit = t < 2 ? (size_t)(t == 1 && kv_v4r() ? 8 : 16) * k.hd : (size_t)k.sb * 16 * 4;
+            const size_t base = (size_t)g * nbc;
+            for (int j = 0; j < n; ++j)
+              v.push_back({b, (base + (size_t)spg.at((size_t)(b0 + j))) * unit, unit});
+          }
+        if (frows_)
+          for (int g = 0; g < k.nkv; ++g)
+            for (int t = 0; t < 2; ++t) {
+              const size_t unit = (size_t)16 * k.hd * (t == 0 ? kc_bytes() : 2), base = (size_t)g * nbc;
+              cl_mem b = t == 0 ? k.L->kc : k.L->vc;
+              for (int j = 0; j < n; ++j)
+                v.push_back({b, (base + (size_t)spg.at((size_t)(b0 + j))) * unit, unit});
+            }
+        continue;
+      }
       const int first = std::min(n, nbc - s0);
       for (int g = 0; g < k.nkv; ++g)
         for (int t = 0; t < (k.L->i8 ? 4 : 0); ++t) {  // (Gemma layers without the int8 copy: the float rows only)
@@ -379,7 +404,18 @@
     }
     if (hp.n_qsa && !br.empty())  // QSA pooled keys of the blocks below the saved positions (the KV blocks' range)
       for (auto& L : layers_)
-        if (L.pk) v.push_back({L.pk, 0, (size_t)std::min(qsa_blocks(ctx), br[0].second * 16 / L.qr) * hp.qsa_dim * 4});
+        if (L.pk) {
+          const int nb = std::min(qsa_blocks(ctx), br[0].second * 16 / L.qr);
+          if (kv_paged_on()) {
+            const int pp = 16 / L.qr;
+            const auto& spg = slot_pages_[slot_];
+            const size_t u = (size_t)hp.qsa_dim * 4;
+            for (int j = 0; j < nb; ++j)
+              v.push_back({L.pk, (size_t)(spg.at((size_t)(j / pp)) * pp + (j % pp)) * u, u});
+          } else {
+            v.push_back({L.pk, 0, (size_t)nb * hp.qsa_dim * 4});
+          }
+        }
     for (auto& L : layers_)
       if (hp.recurrent(L.il)) {
         v.push_back({L.S, 0, state_bytes()});
@@ -692,7 +728,8 @@
     // (ARC_HOST_KEEP_GB set: its room decides whether the model is tight too, as before 2026-11-18; the automatic room
     //  had left it only the share of the weights, so =4 on a model under the 2.5 GiB line kept nothing in RAM. Self
     //  audit 2026-11-19)
-    const double keep_extra = disc ? (double)opt.stream_reserve + std::max(0.0, kv_est(ctx) * std::max(opt.slots, 1) - kv_est(32768)) : 0.0;
+    const int kv_mult = kv_paged_on() ? 1 : std::max(opt.slots, 1);
+    const double keep_extra = disc ? (double)opt.stream_reserve + std::max(0.0, kv_est(ctx) * kv_mult - kv_est(32768)) : 0.0;
     const double keep_def = 2.5 * GiB + keep_extra;  // (the old rule's room, without ARC_HOST_KEEP_GB)
     const double keep_old = [&] {
       if (const char* e = getenv("ARC_HOST_KEEP_GB")) return std::max(0.5, atof(e)) * GiB + keep_extra;
@@ -749,7 +786,7 @@
       //  before. d-dorok's B580, the 27B at 4K, ARC_HOST_KEEP_GB (the room) 1.0 / 0.75 / 0.6 / 0.5: generation 12.87 /
       //  13.22 / 15.18 / 9.94 tok/s, 0.5 paging; the automatic room was ~1.28 (9.69 tok/s). With the exact activations
       //  above it is ~0.9: below 1.0, a step above the 0.6 that ran fastest and 0.4 above the 0.5 that paged, issue #37)
-      const double need = (dense_rows ? 0.25 : 0.4) * GiB + act + stage + resid + snaps + kv_est(ctx, true) * std::max(opt.slots, 1) +
+      const double need = (dense_rows ? 0.25 : 0.4) * GiB + act + stage + resid + snaps + kv_est(ctx, true) * kv_mult +
                           (double)opt.stream_reserve;
       // (less the driver's reserve, which budget already left out: d-dorok's B580 ran the 27B at 4K with 0.3 GiB
       //  more in use than the card reports (room 0.75 GiB: 7.08 tok/s, 11.64 GiB in use of 11.33) and only fell over
@@ -766,10 +803,10 @@
       //  split (mtp_on alone counted it for a file without the block, audit 2026-11-23); its KV per slot, as kv_est's)
       const bool mtp_loads = mtp_on && pp_last() && f_.find("blk." + std::to_string(hp.n_layer) + ".nextn.eh_proj.weight");
       const double mtp_part =
-          mtp_loads ? (double)ctx * hp.n_head_kv * (double)kv_pos_bytes() * std::max(opt.slots, 1) + 0.12 * GiB : 0.0;
+          mtp_loads ? (double)ctx * hp.n_head_kv * (double)kv_pos_bytes() * kv_mult + 0.12 * GiB : 0.0;
       const double apart = 4.0 * std::max(ctx / 256 + 1, 512) * hp.n_head * (hp.head_dim + 2) * 4.0;
       // (the slots' KV together past one 32K context, as keep_extra counts it: 2 slots of 32K used the credit up too)
-      const double kv_long = std::max(0.0, kv_est(ctx, true) * std::max(opt.slots, 1) - kv_est(32768, true));
+      const double kv_long = std::max(0.0, kv_est(ctx, true) * kv_mult - kv_est(32768, true));
       const double credit = std::max(0.0, driver_slack() - kv_long);
       // (not capped at the old rule's room since the audit of 2026-11-23 (the Researcher: "fitting wins"): where the
       //  estimate is above keep_def, the old rule's room did not fit either (the 27B at --slots 2 --mtp and 16K: ~3.1
@@ -782,7 +819,7 @@
         zlog::eprintf("inferzero: room %.3f GiB = fixed %.2f + activations %.3f + staging %.3f + residual %.3f + states %.3f + "
                       "KV %.3f + MTP %.3f + partials %.3f + reserve %.3f - driver credit %.3f (the old rule's %.2f)\n", room / GiB,
                       (dense_rows ? 0.25 : 0.4), act / GiB, stage / GiB, resid / GiB, snaps / GiB,
-                      kv_est(ctx, true) * std::max(opt.slots, 1) / GiB, mtp_part / GiB, apart / GiB,
+                      kv_est(ctx, true) * kv_mult / GiB, mtp_part / GiB, apart / GiB,
                       (double)opt.stream_reserve / GiB, credit / GiB, keep_def / GiB);
       return room;
     };

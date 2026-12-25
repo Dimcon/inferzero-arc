@@ -11,7 +11,7 @@
     linear_f32("gemm_ab", a);
   }
   void layer_gdn(Layer& L, int T, int Mp) {
-    const OV1PassScope ov1p(q2_off_, T > 8 && ov_1pass_dense_on());
+    const OV1PassScope ov1p(q2_off_, T > 16 && ov_1pass_dense_on());
     const int E = hp.n_embd, C = hp.conv_dim(), nv = hp.ssm_nv, nk = hp.ssm_nk, Di = hp.ssm_d_inner;
     float eps = hp.eps;
     const int a_in = act32_for(false);
@@ -101,7 +101,7 @@
           CL_CHECK(clEnqueueCopyBuffer(cl_.queue, gq, L.abin, 0, 0, (size_t)Tq * 2 * nv * 4, 0, nullptr, nullptr));
         }
         if (!upd1) {
-          cl_kernel ku = T > 8 ? k_conv_upd_c_ : k_conv_upd_;
+          cl_kernel ku = T > 16 ? k_conv_upd_c_ : k_conv_upd_;
           set_args(ku, 0, bq, L.conv_state, C, Tq);
           run("conv_state_update", ku, 1, &g1, &l1);
         }
@@ -163,7 +163,7 @@
       return;
     }
     if (!norm_done) {
-      cl_kernel kn = T > 8 ? k_gnorm_c_ : k_gnorm_;
+      cl_kernel kn = T > 16 ? k_gnorm_c_ : k_gnorm_;
       set_args(kn, 0, o_, zc, L.ssm_norm, Di, Mp, T, eps, aq_, asc_, absum_, a_out);
       size_t gws[2] = {256, (size_t)Mp}, lws[2] = {256, 1};
       if (wide_rows(T)) run_rows_wide("gated_norm_quant", kn, Di, T);
@@ -178,7 +178,7 @@
   // Returns whether the attention must use the masks (else it is dense, as while every block is selected).
   bool qsa_prepare(Layer& L, int T, int Mp, int a_in) {
     if (hp.qsa_off) return false;  // (Flash Next with full attention: dense, see engine_setup.h)
-    const OV1PassScope ov1p(q2_off_, T > 8 && ov_1pass_dense_on());
+    const OV1PassScope ov1p(q2_off_, T > 16 && ov_1pass_dense_on());
     const int ldx = (1 + hp.qsa_heads) * hp.qsa_dim;
     linear("qsa_ix", L.ix, Mp, qsa_ixo_, ldx, 0, 0, a_in);
     if (spec_) CL_CHECK(clEnqueueCopyBuffer(cl_.queue, qsa_ixo_, L.ixsv, 0, 0, (size_t)T * ldx * 4, 0, nullptr, nullptr));
@@ -188,7 +188,7 @@
   // pre-norm weight they read (Flash Next: a stand-in, never read)
   std::string qsa_defs(const Layer& L) const {
     return "-DQR=" + std::to_string(L.qr) + " -DQH=" + std::to_string(hp.qsa_heads) + (L.ix_kp ? " -DQSA_PRE" : "") +
-           (hp.qsa_own ? " -DQSA_OWN" : "");
+           (hp.qsa_own ? " -DQSA_OWN" : "") + kv_paged_opt();
   }
   cl_mem qsa_kp(const Layer& L) const { return L.ix_kp ? L.ix_kp : L.ix_kn; }
   // every QSA layer's tail as after the verification pass's first `rows` rows at position p0: from the tail before the
@@ -250,6 +250,7 @@
       cl_kernel k = kernel("ops", defs, "qsa_pool");
       int bb = b0;
       set_args(k, 0, ixo, ld, p0, L.qtail, L.ix_kn, bb, eps, ts, nr, L.pk, kp, rs, rp, ur, sect);
+      ptab_arg(k);
       size_t g1 = (size_t)16 * (b1 - b0), l1 = 16;
       run("qsa", k, 1, &g1, &l1);
     }
@@ -296,23 +297,26 @@
                              "qsa_score_xmx");
         int RR = R;
         set_args(k, 0, qsa_qx_, L.pk, rr, p0, RR, qsa_sc_, lds);
+        ptab_arg(k);
         size_t gws[2] = {64 * (size_t)((lds + 63) / 64), (size_t)((R + 31) / 32)}, lws[2] = {64, 1};
         run("qsa_score", k, 2, gws, lws);
       } else if (qrt > 1) {
         cl_kernel k = kernel("ops", defs + " -DQRT=" + std::to_string(qrt), "qsa_score_rt");
         int RR = R;
         set_args(k, 0, qsa_qx_, L.pk, rr, p0, RR, qsa_sc_, lds);
+        ptab_arg(k);
         size_t gws[2] = {(size_t)(lds + 63) / 64 * 64, (size_t)(R + qrt - 1) / qrt}, lws[2] = {64, 1};
         run("qsa_score", k, 2, gws, lws);
       } else {
         cl_kernel k = kernel("ops", defs, "qsa_score");
         set_args(k, 0, qsa_qx_, L.pk, rr, p0, qsa_sc_, lds);
+        ptab_arg(k);
         size_t gws[2] = {(size_t)(lds + 63) / 64 * 64, (size_t)R}, lws[2] = {64, 1};
         run("qsa_score", k, 2, gws, lws);
       }
       {
         // (up to 8 rows: the seen tiles' list too, for the decode split, where its words a thread fit, QSA_LW)
-        qsa_listed_ = T <= 8 && qsa_tl_ && attn_plan().qsl && (qmw + 255) / 256 <= 8 && QR <= 16 && 16 % QR == 0;
+        qsa_listed_ = T <= 16 && qsa_tl_ && attn_plan().qsl && (qmw + 255) / 256 <= 8 && QR <= 16 && 16 % QR == 0;
         cl_kernel k = kernel("ops", defs + (qsa_listed_ ? " -DQSA_LIST" : ""), "qsa_select");
         set_args(k, 0, qsa_sc_, lds, rr, p0, nt, qsa_mask_, qmw);
         if (qsa_listed_) {
@@ -341,10 +345,10 @@
     const int nh = hp.n_head, nkv = hp.n_head_kv, hd = hp.head_dim, hpg = nh / nkv, QR = L.qr;
     const std::string q = " -DQSA -DQR=" + std::to_string(QR) + v4r_opt();  // (ARC_KV_V4R: both kernels read V)
     int qmw = qsa_mask_words(ctx);
-    if (T > 8) {
+    if (T > 16) {
       auto att_opts = [&](int tpw) {
         return "-cl-intel-256-GRF-per-thread -DHPG=" + std::to_string(hpg) + " -DHS=" + std::to_string(attn_hs()) +
-               " -DTPW=" + std::to_string(tpw) + sb_opt(256) + q;
+               " -DTPW=" + std::to_string(tpw) + sb_opt(256) + q + kv_paged_opt();
       };
       cl_kernel k = nullptr;
       if (attn_q8x_on_) {
@@ -362,6 +366,7 @@
       }
       int p0 = pos0, cx = ctx, nn = nh, TT = T, win = 0, nlo = -1, nhi = -1;
       set_args(k, 0, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, cx, nn, p0, TT, o_, win, nlo, nhi, qsa_mask_, qmw);
+      ptab_arg(k);
       const int tpw = attn_tpw(), lsz = attn_lsz();  // (the attention plan's: zero/gemm/attn_plan.h)
       size_t gws[2] = {(size_t)(T + tpw - 1) / tpw * lsz, (size_t)nkv}, lws[2] = {(size_t)lsz, 1};
       // (--prof: the masks keep each row's top qsa_topk keys)
@@ -378,7 +383,7 @@
     //  splits; 0: the earlier key ranges, 32-256 keys a split toward 512 sub-groups)
     const bool qlist = qsa_listed_;
     cl_kernel kd = kernel("ops", "-cl-intel-256-GRF-per-thread -DHD=" + std::to_string(hd) + " -DHPG=" + std::to_string(hpg) +
-                                     " -DHS=" + std::to_string(hs) + " -DTPW=1" + sb_opt(hd) + q + (qlist ? " -DQLIST" : ""),
+                                     " -DHS=" + std::to_string(hs) + " -DTPW=1" + sb_opt(hd) + q + (qlist ? " -DQLIST" : "") + kv_paged_opt(),
                           "attn_decode");
     int nn = nh, hdd = hd, cp = ctx, w = 0;
     if (qlist && attn_plan().qsl == 2) qsa_list_check(L, T, pos0);
@@ -399,6 +404,7 @@
       size_t gws[2] = {(size_t)ns * 16, (size_t)(nkv * nsp)}, lws[2] = {16, (size_t)nsp};
       launch_bytes(attn_bytes(nkv, hd, p + 1, 1, nh, ns), attn_ops(nh, hd, p, 1, hp.qsa_topk));
       v4w_arg(kd, L);
+      ptab_arg(kd);
       run("attention", kd, 2, gws, lws);
       set_args(k_attn_comb_, 0, apart_, ns, nn, o_, row, hdd, prow);
       size_t g1 = (size_t)nn * hd, l1 = 64;
@@ -632,7 +638,7 @@
   // (a_out >= 0, the plan's fgate (feat/attn-dec3 1c), up to 8 rows: attn_fa also gates and quantizes its output as
   //  attn_gate_quant would, rows Mp, act32 a_out; true when it did, so layer_attn skips attn_gate_quant)
   bool qsa_float_attention(Layer& L, int T, int pos0, bool sparse, int Mp = 0, int a_out = -1) {
-    if (T > 8) {
+    if (T > 16) {
       int nt = 0, nhw = 0;
       if (cl_kernel k = qsa_fx16_kernel(nt, nhw)) {
         int cap = ctx, nh = hp.n_head, pp = pos0, tt = T;
@@ -646,7 +652,7 @@
         return false;
       }
     }
-    const bool split = T <= 8 && pos0 + T > 128;
+    const bool split = T <= 16 && pos0 + T > 128;
     // (the plan's qsl: the split over the row's seen tiles where qsa_select listed them (sparse rows), toward dec_sg
     //  sub-groups, at most fa_part_'s 512 splits a row over the 8 rows' room (8 x 64); else the earlier split, equal
     //  shares of every tile, 8 tiles a split up to 64)
@@ -667,7 +673,7 @@
     const std::string defs = "-cl-intel-256-GRF-per-thread -DGQ=" + std::to_string(gq) + " -DFA_QSA" +
                              (split ? std::string(" -DFA_QSA_SPLIT") : fa_vb_def()) + (qlist ? " -DFA_QLIST" : "") +
                              fa_u1_def() + attn_fa_defs();
-    const bool fgate = a_out >= 0 && T <= 8 && (!split || fcomb);
+    const bool fgate = a_out >= 0 && T <= 16 && (!split || fcomb);
     cl_kernel k = kernel("ops", defs + (fcomb ? " -DFA_FCOMB" : "") + (fgate ? " -DFA_FGATE" + h8f_defs_ : std::string()), "attn_fa");
     int cap = ctx, nh = hp.n_head, nkv = hp.n_head_kv, pp = pos0, tt = T;
     int qmw = sparse ? qsa_mask_words(ctx) : 0, qr = std::max(1, L.qr);
@@ -679,8 +685,8 @@
       if (attn_plan().qsl == 2) qsa_list_check(L, T, pos0);
     }
     if (fcomb) {
-      if (!fa_cnt_) {  // (a count per row (8 at most) and head group (nh at most), all 0)
-        std::vector<int> z((size_t)8 * hp.n_head, 0);
+      if (!fa_cnt_) {  // (a count per row (16 at most) and head group (nh at most), all 0)
+        std::vector<int> z((size_t)16 * hp.n_head, 0);
         fa_cnt_ = buf(z.size() * sizeof(int), z.data());
       }
       set_args(k, qlist ? 16 : 14, fa_cnt_);
@@ -717,7 +723,7 @@
   }
   void layer_attn(Layer& L, int T, int Mp) {
     if (hp.qwen3) return layer_qwen3_attn(L, T, Mp);
-    const OV1PassScope ov1p(q2_off_, T > 8 && ov_1pass_dense_on());
+    const OV1PassScope ov1p(q2_off_, T > 16 && ov_1pass_dense_on());
     const int E = hp.n_embd, nh = hp.n_head, nkv = hp.n_head_kv, hd = hp.head_dim;
     const int ldq = nh * hd * 2 + 2 * nkv * hd;
     const int a_in = act32_for(false);
@@ -747,6 +753,7 @@
                  theta_scale, nr, kq_scale, qrope_, L.kc, L.vc, cx, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, f32a, rs, qsc_, ur, sect);
         size_t gws[2] = {(size_t)(nh + nkv) * 16, (size_t)Tq}, lws[2] = {16, 1};
         v4w_arg(k_attn_prep_, L);
+        ptab_arg(k_attn_prep_);
         run("attn_prep", k_attn_prep_, 2, gws, lws);
         const bool sparse = L.qr > 0 && qsa_seq(L, q.row, Tq, q.pos, q.rs, 0);
         if (!opt.attn_int8 && L.qr > 0) qsa_float_attention(L, Tq, q.pos, sparse);
@@ -767,6 +774,7 @@
                cx, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, f32a, rs, rp, ur, sect);
       size_t gws[2] = {(size_t)(nh + nkv) * 16, (size_t)T}, lws[2] = {16, 1};
       v4w_arg(kp, L);
+      ptab_arg(kp);
       run("attn_prep", kp, 2, gws, lws);
     }
     const bool qsa = batch_.empty() && L.qr > 0 && qsa_prepare(L, T, Mp, a_in);
@@ -800,6 +808,7 @@
       cl_kernel kp = kps;
       int p0 = pos, cx = ctx, nn = nh, TT = T, w = 0;
       set_args(kp, 0, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, cx, nn, p0, TT, o_, w);
+      ptab_arg(kp);
       size_t gws[2] = {(size_t)(T + ap.ps_tpw - 1) / ap.ps_tpw * lsz, (size_t)nkv}, lws[2] = {(size_t)lsz, 1};
       launch_bytes(attn_bytes(nkv, hd, pos + T, T, nh, 0), attn_ops(nh, hd, pos, T, 0));  // (--prof: every position to the chunk's end)
       run("attention", kp, 2, gws, lws);
@@ -809,6 +818,7 @@
       int p0 = pos, cx = ctx;
       int win = 0, nlo = -1, nhi = -1;
       set_args(k_attn_fx_, 0, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, cx, nh, p0, T, o_, win, nlo, nhi);
+      ptab_arg(k_attn_fx_);
       size_t gws[2], lws[2];
       attnfx_grid(T, nkv, gws, lws);
       launch_bytes(attn_bytes(nkv, hd, pos + T, T, nh, 0), attn_ops(nh, hd, pos, T, 0), true);
@@ -818,6 +828,7 @@
       int p0 = pos, cx = ctx;
       int win = 0, nlo = -1, nhi = -1;
       set_args(k_attn_q8_, 0, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, cx, nh, p0, T, o_, win, nlo, nhi);
+      ptab_arg(k_attn_q8_);
       const int tpw = attn_tpw(), lsz = attn_lsz();
       size_t gws[2] = {(size_t)(T + tpw - 1) / tpw * lsz, (size_t)nkv}, lws[2] = {(size_t)lsz, 1};
       launch_bytes(attn_bytes(nkv, hd, pos + T, T, nh, 0), attn_ops(nh, hd, pos, T, 0), ar == gemm::AttnRoute::Q8x);
@@ -853,12 +864,12 @@
 
   void layer_ffn(Layer& L, int T, int Mp) {
     if (npu_ffn(L, T, Mp)) return;  // (ARC_NPU=1: a share of gate / up on the NPU, zero/npu/engine_npu.h)
-    const bool dense_1p = cur_T_ > 8 && ov_1pass_dense_on();
+    const bool dense_1p = cur_T_ > 16 && ov_1pass_dense_on();
     const OV1PassScope ov1p(q2_off_, dense_1p);
     const int E = hp.n_embd, F = hp.n_ff;
     const int a_in = act32_for(false);
     // prompt chunks: the up GEMM applies silu(gate) * up in its epilogue (no split-K for K = n_embd <= 8192)
-    const int fused = cur_T_ > 8 && E <= 8192 && (!q2mm_ || dense_1p) && !h8_q2() && L.up.N ? 1 : 0;  // (two passes: no fused epilogue)
+    const int fused = cur_T_ > 16 && E <= 8192 && (!q2mm_ || dense_1p) && !h8_q2() && L.up.N ? 1 : 0;  // (two passes: no fused epilogue)
     if (!fused) rmsnorm_quant(x_, 0, L.post_norm, E, Mp, T, a_in);
     if (!L.up.N) {  // (gate and up stacked, rows [gate | up] as below: one matmul; Qwen3 dense, see load_weights)
       linear("gemm_gateup", L.gate, Mp, big_, 2 * F, 0, 0, a_in);

@@ -375,7 +375,11 @@ static std::unique_ptr<Loaded> load_model(const std::string& model, const std::s
   if (const std::string o = eng.prompt_order_note(); !o.empty()) LOG_INF("long prompts: %s\n", o.c_str());
   L->tok = std::make_unique<Tokenizer>(eng.gguf());
   zlog::eprintf("loaded in %.1f s | %d layers | ctx %d%s | chunk %d | GPU %.2f GiB%s | weights %s\n", eng.load_ms / 1000,
-          eng.hp.n_layer, eng.ctx, eng.slot_count() > 1 ? (" in each of " + std::to_string(eng.slot_count()) + " slots").c_str() : "",
+          eng.hp.n_layer, eng.ctx,
+          eng.slot_count() > 1
+              ? (eng.kv_paged_on() ? (" shared paged across " + std::to_string(eng.slot_count()) + " slots").c_str()
+                                   : (" in each of " + std::to_string(eng.slot_count()) + " slots").c_str())
+              : "",
           eng.max_chunk, eng.gpu_bytes / 1073741824.0, L->pp ? (" on GPU 0, the last of " + std::to_string(so.gpus) + " stages").c_str() : so.gpus > 1 ? (" on each of " + std::to_string(so.gpus) + " GPUs").c_str() : "",
           eng.w8_resident ? "W8 resident" : "W8 just-in-time");
   // (the resident decoded copy said with its size and how to cap it: --ctx auto keeps it whenever memory allows, so a

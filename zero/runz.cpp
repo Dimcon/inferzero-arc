@@ -829,28 +829,80 @@ static int run_tp(const std::string& model, const EngineOptions& eo, int gpus, c
       return tp.forward(prompt.data(), (int)prompt.size() - s);
     };
     std::vector<std::vector<uint64_t>> alone(NS), batched(NS);
+    std::vector<std::vector<int>> alone_arg(NS), batched_arg(NS);
+    std::vector<std::vector<float>> alone_step0(NS);
     std::vector<int> sl(NS), tk(NS);
     for (int s = 0; s < NS; ++s) {  // each slot alone, K greedy steps
       int t = argmax(feed(s).data());
       for (int k = 0; k < K; ++k) {
         const std::vector<float>& l = tp.forward(&t, 1);
         alone[s].push_back(fnv(l.data()));
+        if (k == 0) alone_step0[s].assign(l.begin(), l.begin() + V);
         t = argmax(l.data());
+        alone_arg[s].push_back(t);
       }
+    }
+    if (getenv("ARC_BATCH_BISECT") && atoi(getenv("ARC_BATCH_BISECT")) != 0) {
+      for (int nb : {2, 3, 4, 5, 6, 8, 9, 10}) {
+        if (nb > NS) continue;
+        std::vector<int> sl_nb(nb), tk_nb(nb);
+        for (int s = 0; s < nb; ++s) {
+          sl_nb[s] = s;
+          tk_nb[s] = argmax(feed(s).data());
+        }
+        const std::vector<float>& l = tp.forward_batch(sl_nb, tk_nb);
+        bool ok = true;
+        double mx = 0.0;
+        int ws = -1, am = 0;
+        for (int s = 0; s < nb; ++s) {
+          if (fnv(&l[s * V]) != alone[s][0]) ok = false;
+          if (argmax(&l[s * V]) != alone_arg[s][0]) ++am;
+          for (size_t i = 0; i < V; ++i) {
+            const double d = std::fabs((double)alone_step0[s][i] - (double)l[s * V + i]);
+            if (std::isnan(d) || d > mx) { mx = std::isnan(d) ? 1e30 : d; ws = s; }
+          }
+        }
+        printf("bisect B=%d: %s, max_abs_diff=%.6g (worst slot %d), argmax_mismatch=%d/%d\n",
+               nb, ok ? "bit-identical" : "DIFFER", mx, ws, am, nb);
+      }
+      return 0;
     }
     for (int s = 0; s < NS; ++s) {
       sl[s] = s;
       tk[s] = argmax(feed(s).data());
     }
+    std::vector<double> max_diff0(NS, 0.0);
+    std::vector<size_t> diff_cnt0(NS, 0);
     for (int k = 0; k < K; ++k) {  // the same K steps, every slot in one pass
       const std::vector<float>& l = tp.forward_batch(sl, tk);
       for (int s = 0; s < NS; ++s) {
         batched[s].push_back(fnv(&l[s * V]));
+        if (k == 0) {
+          for (size_t i = 0; i < V; ++i) {
+            const float a = alone_step0[s][i], b = l[s * V + i];
+            if (a != b) {
+              ++diff_cnt0[s];
+              const double d = std::fabs((double)a - (double)b);
+              if (std::isnan(d) || d > max_diff0[s]) max_diff0[s] = std::isnan(d) ? 1e30 : d;
+            }
+          }
+        }
         tk[s] = argmax(&l[s * V]);
+        batched_arg[s].push_back(tk[s]);
       }
     }
     const bool same = alone == batched;
     printf("batched vs each slot alone, %d slots x %d steps: logits %s\n", NS, K, same ? "bit-identical" : "DIFFER");
+    if (!same) {
+      int arg_diff = 0;
+      for (int s = 0; s < NS; ++s) {
+        for (int k = 0; k < K; ++k) arg_diff += (alone_arg[s][k] != batched_arg[s][k]);
+        printf("  slot %d step 0: argmax alone=%d batched=%d, max_abs_diff=%.6g, diff_count=%zu/%zu\n",
+               s, alone_arg[s][0], batched_arg[s][0], max_diff0[s], diff_cnt0[s], V);
+      }
+      printf("  total argmax mismatches across %d steps: %d\n", NS * K, arg_diff);
+    }
+    if (getenv("ARC_BATCH_CHECK_ONLY") && atoi(getenv("ARC_BATCH_CHECK_ONLY")) != 0) return same ? 0 : 1;
     const int reps = 16;
     for (int B = 1; B <= std::min(NS, tp.batch_rows()); ++B) {
       double best = 1e30, one = 1e30, wait = 0;
@@ -1532,6 +1584,7 @@ static int run_main(int argc, char** argv) {
     return run_pp(model, eo, gpus, split_shares, toks, n_gen, bench_pp, dump_logits, show, prof || prof_gen, prof_gen,
                   must_fit, &ppl_opt);
   }
+  if (slots_check) eo.slots = std::max(eo.slots, 2);  // (paged KV kernels build when slots > 1)
   if (gpus > 1) {
     if (bench_batch > 1) eo.slots = std::min(bench_batch, Engine::kMaxSlots);  // (a split model's slots: made at load)
     return run_tp(model, eo, gpus, toks, n_gen, bench_pp, dump_logits, show, kl_ref, bench_batch, prof || prof_gen, prof_gen, must_fit, &ppl_opt);

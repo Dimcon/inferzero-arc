@@ -386,9 +386,9 @@
   std::string v4w_opt() const { return kv_v4w() ? " -DV4W=" + std::to_string(kv_v4w()) : ""; }
   // bytes of a layer's window (kernels/ops_attn.cl V4W_CH a kv head: the int8 blocks, their scales, the tags)
   size_t v4w_bytes() const { return (size_t)hp.n_head_kv * kv_v4w() * (hp.head_dim * 16 + 68); }
-  // the window as the last argument of attn_prep and the decode attention kernels built with v4r_opt (V4W_ARG)
+  // the window as the last argument (before ptab when KV_PAGED is on) of attn_prep and the decode attention kernels built with v4r_opt (V4W_ARG)
   void v4w_arg(cl_kernel k, const Layer& L) const {
-    if (kv_v4w()) set_last_arg(k, L.vwin);
+    if (kv_v4w()) set_arg_from_end(k, kv_paged_on() ? 1u : 0u, L.vwin);
   }
 
   int gq() const { return gq_div(hp.n_head / hp.n_head_kv, 4); }

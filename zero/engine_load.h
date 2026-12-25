@@ -82,7 +82,7 @@
         zlog::eprintf("inferzero: ARC_KV_V4R: the KV cache's V rotated per head and stored in 4 bits (%zu bytes a position "
                       "and kv head instead of %zu)\n", kv_pos_bytes(), 2 * (size_t)hp.head_dim + 8);
     }
-    k_attn_prep_ = kernel("ops", sb_opt(256) + v4r_opt(), "attn_prep");
+    k_attn_prep_ = kernel("ops", sb_opt(256) + v4r_opt() + kv_paged_opt(), "attn_prep");
     // (ARC_ROPE_TAB=1 / 0, else the kind's, gemm::GpuDefaults::rope_tab: the rotary angles from one table a pass,
     //  qrope_table, in place of every layer's own cos / sin / pow; bit-identical. Not for a batched pass's rows or an
     //  image's, which have their own positions. Only where n_rot is a multiple of 32 up to 256: attn_prep -DROPE_TAB
@@ -91,7 +91,7 @@
     static const int rope_env = getenv("ARC_ROPE_TAB") ? (atoi(getenv("ARC_ROPE_TAB")) != 0 ? 1 : 0) : -1;
     const bool rope_tab = rope_env >= 0 ? rope_env == 1 : gemm_defaults().rope_tab;
     if (rope_tab && hp.n_rot % 32 == 0 && hp.n_rot > 0 && hp.n_rot <= 256) {
-      k_attn_prep_t_ = kernel("ops", sb_opt(256) + v4r_opt() + " -DROPE_TAB", "attn_prep");
+      k_attn_prep_t_ = kernel("ops", sb_opt(256) + v4r_opt() + kv_paged_opt() + " -DROPE_TAB", "attn_prep");
       k_rope_tab_q_ = p("rope_table_q");
       qrope_tab_ = buf((size_t)max_chunk * hp.n_rot * 4);  // (n_rot 64: 256 bytes a row, 2 MB at a chunk of 8,192)
     }
@@ -115,7 +115,7 @@
     auto att = [&](int tpw) {
       return "-cl-intel-256-GRF-per-thread -DHPG=" + std::to_string(hp.n_head / hp.n_head_kv) + " -DHS=" +
              std::to_string(attn_hs()) + " -DTPW=" + std::to_string(tpw) + sb_opt(256) +
-             (hp.qwen3 ? " -DHD=" + std::to_string(hp.head_dim) : std::string()) + v4r_opt();
+             (hp.qwen3 ? " -DHD=" + std::to_string(hp.head_dim) : std::string()) + v4r_opt() + kv_paged_opt();
     };
     // (a hand-set tpw past the driver's limit for the built kernel goes back to the default here: zero/gemm/strategies/attn.h)
     k_attn_q8_ = attn_q8_kernel(att);

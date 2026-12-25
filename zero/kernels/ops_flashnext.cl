@@ -758,7 +758,11 @@ __attribute__((intel_reqd_sub_group_size(16)))
 //  summed; the tail's keys were normed when qsa_tail kept them)
 __kernel void qsa_pool(__global const float* ixo, int ldx, int pos0, __global const float* tail, __global const float* kn,
                        int b0, float eps, float theta_scale, int n_rot, __global float* pk, __global const float* kp,
-                       int rope_shift, __global const int* rpos, int use_rpos, int4 sect) {
+                       int rope_shift, __global const int* rpos, int use_rpos, int4 sect
+#ifdef KV_PAGED
+                       , __global const int* ptab
+#endif
+                       ) {
   const int b = b0 + get_group_id(0), lane = get_sub_group_local_id(), t0 = pos0 / QR * QR;
   float v[QJ];
 #pragma unroll
@@ -788,8 +792,17 @@ __kernel void qsa_pool(__global const float* ixo, int ldx, int pos0, __global co
   __global const int* td = QSA_TAIL_POS((__global float*)tail);
   const int3 rp = pf >= pos0 ? qsa_row_pos(pos0, pf - pos0, rope_shift, rpos, use_rpos) : (int3)(pf + td[0], pf + td[1], pf + td[2]);
   qsa_norm_rope(v, kn, eps, rp, theta_scale, n_rot, sect);
+#ifdef KV_PAGED
+#ifndef QR
+#define QR 16
+#endif
+#define QSA_PP (16 / QR)
+#define QSA_BLK_IX(b_) (ptab[(b_) / QSA_PP] * QSA_PP + ((b_) % QSA_PP))
+#else
+#define QSA_BLK_IX(b_) (b_)
+#endif
 #pragma unroll
-  for (int j = 0; j < QJ; ++j) pk[(size_t)b * QD + lane + 16 * j] = v[j];
+  for (int j = 0; j < QJ; ++j) pk[(size_t)QSA_BLK_IX(b) * QD + lane + 16 * j] = v[j];
 }
 // the tail state after the chunk: raw keys of positions (pos0 + T) / QR * QR .. pos0 + T - 1. grid (QD), one group.
 // (-DQSA_PRE: a key taken from the chunk RMS-normed with kp first, as qsa_pool norms it; the branch is the same for
@@ -873,7 +886,11 @@ __kernel void qsa_tq(__global const float* ixo, int ldx, int pos0, __global cons
 }
 #endif
 // scores of rows r0 .. r0 + R - 1 against the blocks they see (else -1). grid (blocks rounded to 64, R), local (64, 1).
-__kernel void qsa_score(__global const float* qx, __global const float* pk, int r0, int pos0, __global float* sc, int lds) {
+__kernel void qsa_score(__global const float* qx, __global const float* pk, int r0, int pos0, __global float* sc, int lds
+#ifdef KV_PAGED
+                        , __global const int* ptab
+#endif
+                        ) {
   const int b = get_global_id(0), i = get_global_id(1), m = r0 + i, nv = (pos0 + m + 1) / QR;
   __local float q[QH * QD];
   for (int k = get_local_id(0); k < QH * QD; k += get_local_size(0)) q[k] = qx[(size_t)m * QH * QD + k];
@@ -881,7 +898,7 @@ __kernel void qsa_score(__global const float* qx, __global const float* pk, int 
   if (b >= lds) return;
   float s = -1.0f;
   if (b < nv) {
-    __global const float4* kp = (__global const float4*)(pk + (size_t)b * QD);
+    __global const float4* kp = (__global const float4*)(pk + (size_t)QSA_BLK_IX(b) * QD);
     s = 0.0f;
     for (int hh = 0; hh < QH; ++hh) {
       float d = 0.0f;
@@ -903,7 +920,11 @@ __kernel void qsa_score(__global const float* qx, __global const float* pk, int 
 #define QRT 8
 #endif
 __kernel void qsa_score_rt(__global const float* qx, __global const float* pk, int r0, int pos0, int R,
-                           __global float* sc, int lds) {
+                           __global float* sc, int lds
+#ifdef KV_PAGED
+                           , __global const int* ptab
+#endif
+                           ) {
   const int b = get_global_id(0), i0 = get_global_id(1) * QRT;
   __local float q[QRT * QH * QD];
   for (int k = get_local_id(0); k < QRT * QH * QD; k += get_local_size(0)) {
@@ -917,7 +938,7 @@ __kernel void qsa_score_rt(__global const float* qx, __global const float* pk, i
   for (int r = 0; r < QRT; ++r)
 #pragma unroll
     for (int hh = 0; hh < QH; ++hh) d[r][hh] = 0.0f;
-  __global const float4* kp = (__global const float4*)(pk + (size_t)b * QD);
+  __global const float4* kp = (__global const float4*)(pk + (size_t)QSA_BLK_IX(b) * QD);
   for (int k = 0; k < QD / 4; ++k) {
     const float4 kv = kp[k];
 #pragma unroll
@@ -1668,7 +1689,11 @@ __kernel void gemm_router_xmx(__global const float* x, int ld_in, int K, __globa
 // grid: (64 * ceil(lds / 64), ceil(R / 32)), local: (64, 1)
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void qsa_score_xmx(__global const float* qx, __global const float* pk, int r0, int pos0, int R,
-                            __global float* sc, int lds) {
+                            __global float* sc, int lds
+#ifdef KV_PAGED
+                            , __global const int* ptab
+#endif
+                            ) {
   const int lid = get_local_id(0), sg = lid >> 4, lane = lid & 15;
   const int wg_row0 = (int)get_group_id(1) * 32;
   const int i0 = wg_row0 + sg * 8;
@@ -1704,7 +1729,7 @@ __kernel void qsa_score_xmx(__global const float* qx, __global const float* pk, 
     }
     for (int t = 0; t < 4; ++t) {
       const int kl = 4 * t + sg;
-      const int gk = min(b0 + kl, lds - 1);
+      const int gk = QSA_BLK_IX(min(b0 + kl, lds - 1));
       __global const float* kp = pk + (size_t)gk * 128 + lane * 8;
       const float4 f0 = vload4(0, kp);
       const float4 f1 = vload4(1, kp);

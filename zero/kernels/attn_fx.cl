@@ -50,10 +50,18 @@
 // (the 8 rows' reductions over the 16 lanes, P's rows as the A operand of the P . V DPAS, the DPAS itself: tile.h.cl's
 //  tile_rmax8 / tile_rsum8, tile_p_pair, tile_i8_r8 / tile_u8_r8; kernels/gemm/tile.h.cl, put in front of this file)
 
+#ifdef KV_PAGED
+#define FX_PTAB_ARG , __global const int* ptab
+#define FX_BLK_IX(b) ptab[(b)]
+#else
+#define FX_PTAB_ARG
+#define FX_BLK_IX(b) ((b) % nbc)
+#endif
+
 __attribute__((intel_reqd_sub_group_size(16)))
 __kernel void attn_fx(__global const char* qi, __global const float* qsc, __global const uint* kq,
                       __global const float* ksc, __global const uint4* vq, __global const float* vsc, int cap,
-                      int nh, int pos0, int M_valid, __global float* out, int win, int nc_lo, int nc_hi) {
+                      int nh, int pos0, int M_valid, __global float* out, int win, int nc_lo, int nc_hi FX_PTAB_ARG) {
   (void)win; (void)nc_lo; (void)nc_hi;  // (attn_q8's arguments; the engine sends only plain causal prompts here)
   const int lid = get_local_id(0), sg = lid / 16, lane = lid % 16;
   const int tg = sg % NT, hh = sg / NT;
@@ -120,7 +128,7 @@ __kernel void attn_fx(__global const char* qi, __global const float* qsc, __glob
 
   for (int s = 0; s < nsp; ++s) {
     const int k0 = 32 * s, b0 = 2 * s, b1 = min(2 * s + 1, bl);  // (b1 past the last block: its keys are all masked)
-    const size_t o0 = blk0 + (size_t)(b0 % nbc), o1 = blk0 + (size_t)(b1 % nbc);
+    const size_t o0 = blk0 + (size_t)FX_BLK_IX(b0), o1 = blk0 + (size_t)FX_BLK_IX(b1);
     __global const uint* kp0 = kq + o0 * FX_BU;
     __global const uint* kp1 = kq + o1 * FX_BU;
 #if defined(FX_PF) && defined(cl_intel_subgroup_buffer_prefetch)
@@ -133,7 +141,7 @@ __kernel void attn_fx(__global const char* qi, __global const float* qsc, __glob
     if (s + FX_PFD < nsp) {
       const int nb0 = 2 * (s + FX_PFD), nb1 = min(2 * (s + FX_PFD) + 1, bl);
       for (int p = sg; p < 32; p += FX_NSG) {
-        const size_t ob = blk0 + (size_t)(((p & 8) ? nb1 : nb0) % nbc);
+        const size_t ob = blk0 + (size_t)FX_BLK_IX((p & 8) ? nb1 : nb0);
 #ifdef V4R  // (a packed V block is 4 pieces: the other 4 of V's are left out)
         if ((p & 16) && (p & 4)) continue;
         __global const uint* base = (p & 16) ? (__global const uint*)vq + ob * (FX_BU / 2) : kq + ob * FX_BU;

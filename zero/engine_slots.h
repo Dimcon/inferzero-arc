@@ -14,7 +14,8 @@
     size_t n = 4 * (size_t)std::max(c / 256 + 1, 512) * hp.n_head * (hp.head_dim + 2) * 4;  // apart_
     if (stage_qsa_count() > 0)
       n += (size_t)256 * qsa_blocks(c) * 4 + (size_t)max_chunk * qsa_mask_words(c) * 4 +  // QSA scores, masks
-           (attn_plan().qsl ? (size_t)8 * qsa_tls(c) * 4 : 0);  // and the seen tiles' lists
+           (attn_plan().qsl ? (size_t)16 * qsa_tls(c) * 4 : 0);  // and the seen tiles' lists
+    if (kv_paged_on()) n += (size_t)((c + 15) / 16) * 4 + 64;  // slot 0's page table (ptab_)
     if (lm_stream_alloc()) {  // (as alloc_buffers makes it; DeepSeek-V4.1 returned above)
       const int seg = lm_seg_for(c);
       n += (size_t)(seg + max_chunk) * (hp.hce() + (has_ple() ? hp.n_embd : 0)) * 4;  // x_all_ (+ PLE rows)
@@ -275,6 +276,7 @@
       pos = hsnap_.pos;
       return true;
     }
+    kv_pool_trim(slot_, hsnap_.pos);
     size_t k = 0;
     for (auto& L : layers_)
       if (hp.recurrent(L.il)) {
@@ -389,8 +391,76 @@
     dfl_probe_ = false;
   }
   int bound_slot() const { return slot_; }
-  static constexpr int kMaxSlots = 8;
+  static constexpr int kMaxSlots = 16;
   static constexpr int kSlotCtxFloor = 32768;
+  static constexpr int kKvPageSize = 16;
+
+  // True dynamically paged shared KV + QSA pool across slots when --slots > 1 (--ctx = total pool).
+  bool kv_paged_on() const {
+    static const bool env_on = !getenv("ARC_KV_PAGED") || atoi(getenv("ARC_KV_PAGED")) != 0;
+    if (!env_on || opt.slots <= 1 || !opt.attn_int8 || hp.swa_rings || hp.ds41 || hp.inkling || hp.qwen3) return false;
+    for (int r : hp.qsa_ratio)
+      if (r > 0 && (r > kKvPageSize || kKvPageSize % r != 0)) return false;
+    return true;
+  }
+  std::string kv_paged_opt() const { return kv_paged_on() ? " -DKV_PAGED" : ""; }
+  cl_mem ptab_ = nullptr;
+  void ptab_arg(cl_kernel k) const {
+    if (kv_paged_on()) set_last_arg(k, ptab_);
+  }
+
+  int kv_num_pages_ = 0;
+  std::vector<int> kv_free_pages_;
+  std::vector<std::vector<int>> slot_pages_;
+
+  void kv_pool_init(int n_slots) {
+    kv_num_pages_ = (ctx + kKvPageSize - 1) / kKvPageSize;
+    kv_free_pages_.clear();
+    if (kv_paged_on()) {
+      kv_free_pages_.reserve(kv_num_pages_);
+      for (int p = kv_num_pages_ - 1; p >= 0; --p) kv_free_pages_.push_back(p);
+    }
+    slot_pages_.assign(std::max(1, n_slots), {});
+  }
+  int kv_free_pages() const { return (int)kv_free_pages_.size(); }
+  size_t kv_free_tokens() const {
+    return kv_paged_on() ? (size_t)kv_free_pages_.size() * kKvPageSize : (size_t)std::max(0, ctx - pos);
+  }
+  int kv_slot_pages(int s) const {
+    return s >= 0 && s < (int)slot_pages_.size() ? (int)slot_pages_[s].size() : 0;
+  }
+  int kv_slot_pos(int s) const { return s == slot_ ? pos : slot_host_[s].pos; }
+  int kv_pages_needed(int s, int end_pos) const {
+    if (!kv_paged_on() || end_pos <= 0) return 0;
+    const int want = (end_pos + kKvPageSize - 1) / kKvPageSize;
+    return std::max(0, want - kv_slot_pages(s));
+  }
+  void kv_pool_ensure(int s, int end_pos) {
+    if (!kv_paged_on() || end_pos <= 0) return;
+    if (s != slot_) throw std::logic_error("kv_pool_ensure: slot not bound");
+    const int want = (end_pos + kKvPageSize - 1) / kKvPageSize;
+    if (want > kv_num_pages_) throw std::runtime_error("context overflow");
+    auto& sp = slot_pages_[s];
+    if ((int)sp.size() >= want) return;
+    const int need = want - (int)sp.size();
+    if ((int)kv_free_pages_.size() < need) throw std::runtime_error("shared KV pool exhausted");
+    const int old_n = (int)sp.size();
+    for (int i = 0; i < need; ++i) {
+      sp.push_back(kv_free_pages_.back());
+      kv_free_pages_.pop_back();
+    }
+    CL_CHECK(clEnqueueWriteBuffer(cl_.queue, ptab_, CL_TRUE, (size_t)old_n * sizeof(int), (size_t)need * sizeof(int),
+                                  sp.data() + old_n, 0, nullptr, nullptr));
+  }
+  void kv_pool_trim(int s, int keep_pos) {
+    if (!kv_paged_on() || s < 0 || s >= (int)slot_pages_.size()) return;
+    const int keep = keep_pos > 0 ? (keep_pos + kKvPageSize - 1) / kKvPageSize : 0;
+    auto& sp = slot_pages_[s];
+    while ((int)sp.size() > keep) {
+      kv_free_pages_.push_back(sp.back());
+      sp.pop_back();
+    }
+  }
   // GPU share bytes left to the driver (the user's choice): 0.5 GiB by default on iGPUs and discrete cards alike (1.2 GiB
   // until 2026-11-08); ARC_DRIVER_RESERVE_GB=N, or serverz / runz --driver-reserve-gb N (zero-server -DriverReserveGb N),
   // sets it, 0 to 8 GiB. Read once per process
@@ -434,14 +504,21 @@
     };
     // (with the verification pass's state, so that a slot's drafts can wait for verify_done while other slots run:
     //  S_next and the inputs verify_done replays, the pass's hidden states, its DFlash2 rows)
+    const bool paged = kv_paged_on();
     auto add_layer = [&](Layer& L) {
-      for (cl_mem* f : {&L.kq, &L.vq, &L.ksc, &L.vsc, &L.vwin, &L.conv_state, &L.S, &L.pk, &L.S_next, &L.conv_pre, &L.ixsv,
-                        &L.xin, &L.qkvin, &L.abin})
-        add(*f);
-      if (!opt.attn_int8 || frows_) { add(L.kc); add(L.vc); }
+      if (paged) {
+        for (cl_mem* f : {&L.vwin, &L.conv_state, &L.S, &L.S_next, &L.conv_pre, &L.ixsv, &L.xin, &L.qkvin, &L.abin})
+          add(*f);
+      } else {
+        for (cl_mem* f : {&L.kq, &L.vq, &L.ksc, &L.vsc, &L.vwin, &L.conv_state, &L.S, &L.pk, &L.S_next, &L.conv_pre,
+                          &L.ixsv, &L.xin, &L.qkvin, &L.abin})
+          add(*f);
+        if (!opt.attn_int8 || frows_) { add(L.kc); add(L.vc); }
+      }
     };
     for (auto& L : layers_) add_layer(L);
     if (mtp_block_) add_layer(mtp_);
+    if (paged) add(ptab_);
     add(hlast_);
     add(hpend_);
     add(hver_);
@@ -478,6 +555,7 @@
     }
     slot_ptrs_.assign(n, {});
     slot_host_.assign(n, SlotHost());
+    kv_pool_init(n);
     for (cl_mem* r : roles_) slot_ptrs_[0].push_back((*r)->ptr);
     for (int s = 1; s < n; ++s)
       for (cl_mem* r : roles_) {
@@ -529,6 +607,7 @@
     BatchGuard guard{*this, slot_};
     for (int b = 0; b < B; ++b) {  // (pending MTP rows of accepted drafts first, each in its slot)
       bind(slots[b]);
+      kv_pool_ensure(slots[b], pos + 1);
       if (has_mtp) flush_mtp_pending();
       ring_guard(1);
     }
@@ -666,6 +745,7 @@
     BatchGuard guard{*this, slot_};
     for (int b = 0; b < B; ++b) {
       bind(slots[b]);
+      kv_pool_ensure(slots[b], pos + n[b]);
       flush_mtp_pending();
       ring_guard(n[b]);
     }
@@ -817,7 +897,18 @@
   // (the roles add_slots copies: the KV caches and QSA keys of ctx_bytes; per recurrent layer S and conv_state, with
   //  drafts also S_next, conv_pre, xin, qkvin, abin; hlast_ / hpend_ / hver_; DFlash2's rings and rows)
   size_t slot_bytes(int c) const {
-    size_t n = ctx_bytes(c) - ctx_buf_bytes(c);
+    size_t n = 0;
+    if (kv_paged_on()) {
+      const int cc = (c + 15) / 16 * 16;
+      n = (size_t)(cc / 16) * 4 + 64;  // per-slot ptab_
+      if (kv_v4w()) {
+        size_t nl = mtp_block_ ? 1 : 0;
+        for (const Layer& L : layers_) nl += !hp.recurrent(L.il);
+        n += nl * v4w_bytes();
+      }
+    } else {
+      n = ctx_bytes(c) - ctx_buf_bytes(c);
+    }
     const bool spec = (opt.mtp || copy_on()) && !hp.gemma;
     for (const Layer& L : layers_)
       if (hp.recurrent(L.il)) {

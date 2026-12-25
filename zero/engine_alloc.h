@@ -39,8 +39,13 @@
       qsa_qx_ = buf(M * (size_t)hp.qsa_heads * hp.qsa_dim * 4);
       qsa_sc_ = buf((size_t)256 * qsa_blocks(ctx) * 4 + 64);
       qsa_mask_ = buf(M * (size_t)qsa_mask_words(ctx) * 4 + 64);
-      if (attn_plan().qsl) qsa_tl_ = buf((size_t)8 * qsa_tls(ctx) * 4);
+      if (attn_plan().qsl) qsa_tl_ = buf((size_t)16 * qsa_tls(ctx) * 4);
       if (hp.qsa_own) qsa_bak_ = buf(conv_bytes() - qsa_tail_off(0));  // (the QSA 27B's tails, see qsa_spec_save)
+    }
+    if (kv_paged_on()) {
+      kv_num_pages_ = (ctx + kKvPageSize - 1) / kKvPageSize;
+      ptab_ = buf((size_t)kv_num_pages_ * sizeof(int) + 64);
+      fill(ptab_, ptab_->size);
     }
     asc_ = buf(M * (maxK / 32) * 4 * (q2mm_ ? 2 : 1));
     if (hp.moe) asct_ = buf(M * (hp.n_embd / 32) * 4);

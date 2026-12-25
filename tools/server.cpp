@@ -526,6 +526,8 @@ class Server {
         st.set("busy", busy_.load() > 0);
         st.set("position", eng_.pos);
         st.set("slots", (int)slots_.size());
+      r.set("kv_paged", eng_.kv_paged_on());
+      r.set("slots", (int)slots_.size());
         if (!last_timings_.is_null()) st.set("last", last_timings_);
         r.set("stats", st);
       }
@@ -808,6 +810,31 @@ class Server {
     if (eng_.bound_slot() == k) wipe_bound();
     else slots_[k].stale = true;
   }
+  // Free LRU idle slots until at least `need_pages` physical pages are available in the shared paged KV pool.
+  bool ensure_kv_pool_need(int keep_slot, int need_pages) {
+    if (!eng_.kv_paged_on() || need_pages <= 0) return true;
+    const int saved = cur_slot_;
+    bool ok = true;
+    while (eng_.kv_free_pages() < need_pages) {
+      int vic = -1;
+      for (int k = 0; k < (int)slots_.size(); ++k) {
+        if (k == keep_slot || slots_[k].busy || eng_.kv_slot_pages(k) == 0) continue;
+        if (vic < 0 || slots_[k].used < slots_[vic].used) vic = k;
+      }
+      if (vic < 0) { ok = false; break; }
+      use_slot(vic);
+      wipe_bound();
+      eng_.drop_host_snapshot();
+      cached_.clear();
+      cur_saved_ = false;
+      last_gen_cut_ = 0;
+    }
+    if (cur_slot_ != saved) use_slot(saved);
+    return ok;
+  }
+  bool ensure_kv_pool(int keep_slot, int target_end_pos) {
+    return ensure_kv_pool_need(keep_slot, eng_.kv_pages_needed(keep_slot, target_end_pos));
+  }
   void run_batch(const std::vector<GenStep*>& st) {
     const int V = eng_.hp.n_vocab;
     // (a slot's tokens before its step's token: copy drafting's context, opt.copy_draft; the bound slot's in cached_)
@@ -820,6 +847,8 @@ class Server {
         g.drafts = eng_.mtp_draft(g.tok, g.max_drafts, hist(g.slot));
       }
       if (!g.drafts.empty()) {
+        if (!ensure_kv_pool(g.slot, eng_.pos + 1 + (int)g.drafts.size()))
+          throw std::runtime_error("shared KV pool exhausted by active requests");
         g.dflash = eng_.last_draft_dflash();
         eng_.defer_logits = g.compact;
         const auto& lv = eng_.verify(g.tok, g.drafts);
@@ -827,6 +856,8 @@ class Server {
         if (!eng_.compact_pending()) g.rows.assign(lv.begin(), lv.begin() + (1 + g.drafts.size()) * V);
       } else {
         // Copy drafting on a split can have no continuation to reuse; decode this token normally.
+        if (!ensure_kv_pool(g.slot, eng_.pos + 1))
+          throw std::runtime_error("shared KV pool exhausted by active requests");
         eng_.defer_logits = g.compact;
         const auto& lv = eng_.forward(&g.tok, 1);
         eng_.defer_logits = false;
@@ -862,6 +893,11 @@ class Server {
         rows.push_back({g->tok});
         rows.back().insert(rows.back().end(), g->drafts.begin(), g->drafts.end());
       }
+      int total_need = 0;
+      for (size_t b = 0; b < st.size(); ++b)
+        total_need += eng_.kv_pages_needed(st[b]->slot, eng_.kv_slot_pos(st[b]->slot) + (int)rows[b].size());
+      if (!ensure_kv_pool_need(cur_slot_, total_need))
+        throw std::runtime_error("shared KV pool exhausted by active requests");
       eng_.bind(cur_slot_);
       const std::vector<float>& lv = eng_.verify_batch(sl, rows);
       size_t r0 = 0;
@@ -871,7 +907,13 @@ class Server {
       }
     } else {
       std::vector<int> tk;
-      for (GenStep* g : st) tk.push_back(g->tok);
+      int total_need = 0;
+      for (GenStep* g : st) {
+        tk.push_back(g->tok);
+        total_need += eng_.kv_pages_needed(g->slot, eng_.kv_slot_pos(g->slot) + 1);
+      }
+      if (!ensure_kv_pool_need(cur_slot_, total_need))
+        throw std::runtime_error("shared KV pool exhausted by active requests");
       const std::vector<float>& lv = eng_.forward_batch(sl, tk);
       for (size_t b = 0; b < st.size(); ++b) st[b]->rows.assign(lv.begin() + b * V, lv.begin() + (b + 1) * V);
     }
@@ -1188,7 +1230,7 @@ static int server_main(int argc, char** argv) {
       {"--image-min-tokens", "a number of tokens"}, {"--image-max-tokens", "a number of tokens"},
       {"--mtp-drafts", "a number, e.g. 3"}, {"--mtp-min-p", "a probability, e.g. 0.5"}, {"--copy-draft", ""}, {"--think-budget", "a number of tokens"}, {"--preserve-thinking", ""},
       {"--kernels", "a folder"}, {"--session-cache-gb", "GiB, 0 = off"}, {"--session-dir", "a folder"},
-      {"--slots", "1..8"}, {"--gpus", "1..64"}, {"--split", "tensor or layer"}, {"--tensor-split", "shares a GPU, e.g. 3,1"},
+      {"--slots", "1..16"}, {"--gpus", "1..64"}, {"--split", "tensor or layer"}, {"--tensor-split", "shares a GPU, e.g. 3,1"},
       {"--no-swap", ""}, {"--no-web-tools", ""},
       {"--whisper", "auto (or on), off, or a faster-whisper folder with model.bin"},
       {"--asr", "auto (or on), off, or a Qwen3-ASR .gguf file"}, {"--asr-slots", "1..4"},
@@ -1330,7 +1372,7 @@ static int server_main(int argc, char** argv) {
     else if (a == "--kernels") so.eo.kernel_dir = next();
     else if (a == "--session-cache-gb") so.sess_gb = std::clamp(to_double(a, next()), 0.0, 4096.0);
     else if (a == "--session-dir") so.sess_dir = next();
-    else if (a == "--slots") so.eo.slots = std::clamp(to_int(a, next()), 1, 8);
+    else if (a == "--slots") so.eo.slots = std::clamp(to_int(a, next()), 1, 16);
     else if (a == "--gpus") so.gpus = std::clamp(to_int(a, next()), 1, 64);
     else if (a == "--split") {  // (zero/mgpu: tensor, each layer's matrices over the GPUs; layer, ranges of layers)
       const std::string v = next();
@@ -1474,7 +1516,7 @@ static int server_main(int argc, char** argv) {
             "  --port P              port (default 8080);  --host H  address (default 0.0.0.0; 0.0.0.0: this network)\n"
             "  --mtp                 faster answers with the model's own drafts, the same text\n"
             "  --gpus N              one model over N GPUs (--split layer: by layers; docs/multi-gpu.md)\n"
-            "  --slots N             N conversations at once (1..8)\n"
+            "  --slots N             N conversations at once (1..16)\n"
             "  --fast                Qwen3.8 Flash Next's fast mode (prompts ~1.7x as fast, less exact on code)\n"
             "  --think-budget N      at most N reasoning tokens a reply\n"
             "  --alias NAME          the model's id in the API (default: the file name)\n"
@@ -1540,9 +1582,9 @@ static int server_main(int argc, char** argv) {
             "                        dense and standard MoE such as the 35B-A3B; not Flash Next, Gemma or DeepSeek; text\n"
             "                        chat with --slots, as the tensor split). Gemma 4 runs on one GPU either way\n"
             "  --tensor-split a,b,.. with --split layer: each GPU's share of the layers (GPU 0's first; default equal)\n"
-            "  --slots N             hold N conversations at once (1..8, default 1), each with its own KV cache and states\n"
-            "                        of --ctx tokens (auto: the context that fits N of them; MoE with experts on the\n"
-            "                        SSD: 128K in all, at least 32K each); requests in different slots take turns step\n"
+            "  --slots N             hold N conversations at once (1..16, default 1), each with its own KV cache and states\n"
+            "                        (with --slots > 1, --ctx is the shared paged pool across slots; MoE with experts on\n"
+            "                        the SSD: 128K in all, at least 32K each); requests in different slots take turns step\n"
             "                        by step (a prompt piece, a generated token), and requests generating at the same\n"
             "                        time run their next tokens and drafts in one pass (Qwen, Gemma 4; Flash Next\n"
             "                        without a drafter; ARC_NO_BATCH=1: turns only)\n"
@@ -2667,8 +2709,8 @@ static int server_main(int argc, char** argv) {
       };
       if (!rq.local_peer) return fail(403, "changing the slots is only for this computer");
       Json in;
-      if (!Json::try_parse(rq.body, in) || !in["slots"].is_number()) return fail(400, "expected {\"slots\": 1-8}");
-      const int n = (int)in["slots"].as_clamped(1, 1, 8);  // (clamped before the cast: 1e308 is valid JSON)
+      if (!Json::try_parse(rq.body, in) || !in["slots"].is_number()) return fail(400, "expected {\"slots\": 1-16}");
+      const int n = (int)in["slots"].as_clamped(1, 1, 16);  // (clamped before the cast: 1e308 is valid JSON)
       SwapHold hold(sw, swap_mu, sw_snap);
       if (!cur) return no_model(rs);
       auto reply = [&] {

@@ -414,12 +414,20 @@
     try {
       const cl_mem bq = mk(qi.data(), qi.size() * 4), bqs = mk(qsc.data(), qsc.size() * 4), bk = mk(kq.data(), kq.size() * 4),
                    bks = mk(ksc.data(), ksc.size() * 4), bv = mk(vq.data(), vq.size() * 4), bvs = mk(vsc.data(), vsc.size() * 4);
+      std::vector<int> id_pt;
+      cl_mem bp = nullptr;
+      if (kv_paged_on()) {
+        id_pt.resize((size_t)nbc);
+        for (int i = 0; i < nbc; ++i) id_pt[i] = i;
+        bp = mk(id_pt.data(), id_pt.size() * 4);
+      }
       std::vector<float> res[2];
       for (int x = 0; x < 2; ++x) {
         const cl_mem bo = mk(out.data(), out.size() * 4);
         cl_kernel k = x == 0 ? kernel("ops", attn_q8_defs_, "attn_q8") : kernel("attnx", attnx_defs(), "attn_q8");
         int cx = cap, nn = nh, p0 = 0, mm = M, win = 0, nlo = -1, nhi = -1;
         set_args(k, 0, bq, bqs, bk, bks, bv, bvs, cx, nn, p0, mm, bo, win, nlo, nhi);
+        if (bp) set_last_arg(k, bp);
         size_t gws[2] = {(size_t)(M + tpw - 1) / tpw * lsz, 1}, lws[2] = {(size_t)lsz, 1};
         run("attnx_check", k, 2, gws, lws);
         res[x].resize(out.size());
@@ -499,7 +507,7 @@
     const bool qre = ap.fx_qre && extra.find("FX_QRE") == std::string::npos;
     return std::string(grf128 ? "" : "-cl-intel-256-GRF-per-thread ") + "-DHD=" + std::to_string(hd) + " -DHPG=" + std::to_string(hpg) +
            " -DNT=" + std::to_string(fx_nt_) + " -DNH=" + std::to_string(fx_nh_) + pfd + (qre ? " -DFX_QRE" : "") + extra +
-           v4r_opt();  // (ARC_KV_V4R: V's 4-bit blocks, as attn_q8's options say; the start check below reads them too)
+           v4r_opt() + kv_paged_opt();  // (ARC_KV_V4R / KV_PAGED)
   }
   const char* attnfx_which() const { return "attnfx"; }
   const char* attnfx_name() const { return "attn_fx"; }
@@ -561,12 +569,19 @@
         for (auto& v : vsc) v = 1e-3f * (1 + rnd() % 100);
         const cl_mem bq = mk(qi.data(), qi.size() * 4), bqs = mk(qsc.data(), qsc.size() * 4), bk = mk(kq.data(), kq.size() * 4),
                      bks = mk(ksc.data(), ksc.size() * 4), bv = mk(vq.data(), vq.size() * 4), bvs = mk(vsc.data(), vsc.size() * 4);
+        cl_mem bp = nullptr;
+        if (kv_paged_on()) {
+          std::vector<int> id_pt((size_t)nbc);
+          for (int i = 0; i < nbc; ++i) id_pt[i] = i;
+          bp = mk(id_pt.data(), id_pt.size() * 4);
+        }
         std::vector<float> res[2];
         for (int x = 0; x < 2; ++x) {
           const cl_mem bo = mk(out.data(), out.size() * 4);
           cl_kernel k = x == 0 ? k_attn_q8_ : kernel(attnfx_which(), attnfx_defs(), attnfx_name());
           int cx = c.cap, nn = nh, p0 = c.p0, mm = c.M, win = 0, nlo = -1, nhi = -1;
           set_args(k, 0, bq, bqs, bk, bks, bv, bvs, cx, nn, p0, mm, bo, win, nlo, nhi);
+          if (bp) set_last_arg(k, bp);
           size_t gws[2] = {(size_t)(c.M + tpw - 1) / tpw * lsz, 1}, lws[2] = {(size_t)lsz, 1};
           if (x == 1) attnfx_grid(c.M, 1, gws, lws);
           run("attnfx_check", k, 2, gws, lws);

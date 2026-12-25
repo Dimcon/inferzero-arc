@@ -984,6 +984,7 @@
     const int T = 1 + (int)drafts.size();
     if (drafts.empty() || (int)drafts.size() > max_drafts()) throw std::runtime_error("verify: too many drafts");
     if (pos + T > ctx) throw std::runtime_error("context overflow");
+    kv_pool_ensure(slot_, pos + T);
     flush_mtp_pending();
     std::vector<int> toks{tok};
     toks.insert(toks.end(), drafts.begin(), drafts.end());
@@ -1036,7 +1037,10 @@
       }
     if (hp.hc && hp.ple_layer >= 0 && accepted < nd) hc_rollback(accepted + 1);
     else if (hp.qsa_own && accepted < nd) qsa_rollback(accepted + 1);
-    if (accepted < nd) pos -= nd - accepted;
+    if (accepted < nd) {
+      pos -= nd - accepted;
+      kv_pool_trim(slot_, pos);
+    }
     if (!has_mtp) {
       last_drafts_.clear();
       return;

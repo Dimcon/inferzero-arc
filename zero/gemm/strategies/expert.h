@@ -124,12 +124,12 @@ gemm::Plan plan_experts(const Layer& L, int T) {
   //  Audit 2026-11-18: only when the engine runs two passes (ARC_G4_ONE=1 leaves q2mm_ off and no residual is
   //  written), and fused per tile wherever moe_rg would not take the experts (its TM 16 and F % 64), which ran one
   //  pass silently)
-  const bool q2on = q2_ && q2mm_ && !(T > 8 && ov_1pass_moe_on());
-  const bool rg_fits = (T <= 8 ? tm_dec : tm_std) == 16 && F % 64 == 0;
-  x.q2f = q2on && hp.moe_std && ((T <= 8 && T < rg_min0) || !moe_rg_layer_ok(L) || !rg_fits);
+  const bool q2on = q2_ && q2mm_ && !(T > 16 && ov_1pass_moe_on());
+  const bool rg_fits = (T <= 16 ? tm_dec : tm_std) == 16 && F % 64 == 0;
+  x.q2f = q2on && hp.moe_std && ((T <= 16 && T < rg_min0) || !moe_rg_layer_ok(L) || !rg_fits);
   x.q2g = q2on && !x.q2f;
   const bool q2f = x.q2f, q2g = x.q2g;
-  const int tm = T == 1 && !q2g ? 1 : q2f ? (T <= 4 ? 4 : 8) : hp.moe_std ? (T <= 8 ? tm_dec : tm_std) : 16, n = T * NU;
+  const int tm = T == 1 && !q2g ? 1 : q2f ? (T <= 4 ? 4 : 8) : hp.moe_std ? (T <= 16 ? tm_dec : tm_std) : 16, n = T * NU;
   x.tm = tm, x.n = n;
   // the tile count is only known on the GPU: launch for the most tiles possible (extra work-groups exit). A tile holds
   // at least one slot, so never more than the slots: 4 rows of 8 experts 32, not 40 (2026-12-12)
@@ -147,7 +147,7 @@ gemm::Plan plan_experts(const Layer& L, int T) {
   const bool hc1 = hp.hc && tm == 1;
   x.gu_rows = gr_gu_e ? gr_gu_e : hc1 && q2_ && gd.moe_hc_gr_gu_2p ? gd.moe_hc_gr_gu_2p : gd.moe_gr_gu;
   const int gr_dn = gr_dn_e ? gr_dn_e : gd.moe_gr_dn;
-  x.dn_rows = T == 1 ? gr_dn : T <= 8 ? gr_dn_s : 1;
+  x.dn_rows = T == 1 ? gr_dn : T <= 16 ? gr_dn_s : 1;
   // (one token: R groups of those rows a sub-group in turn, so a work-group stages its decode tables once for R times
   //  the rows; bit-identical. Qwen3.6 35B on the 125H, moe_bench, 40 layers: gate / up R 1 / 2 / 4 / 8 151 / 141 / 140
   //  / 200 us, down (4 rows) R 1 / 2 / 4 97 / 93 / 91 us. ARC_MOE_RL_GU / ARC_MOE_RL_DN = 1..8)

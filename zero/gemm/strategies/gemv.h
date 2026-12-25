@@ -452,7 +452,7 @@ void plan_gemv_mt(const GpuWeight& w, int acc, gemm::GemvMtParams& m) const {
   // (Qwen3-ASR's Q8_0 in two-pass mode, 2-4 rows (batched parts): gemv_mt_v, both passes over one read of the weights
   //  (gemv_mt has no -DQ2F: two launches, every matrix read twice). Tiled IQ3_S, ARC_IQ3S_TILE: gemv_mt with the IQ3T
   //  decode; gemv_mt_v reads one superblock a lane)
-  m.vk = gemv_v_ok(w) || (w.type == GGML_IQ3_S && !w.iq3t) || (hp.qwen3 && w.type == GGML_Q8_0 && q2_fuse_ && acc <= 1);
+  m.vk = gemv_v_ok(w) || (w.type == GGML_IQ3_S && !w.iq3t) || (w.type == GGML_Q8_0 && q2_fuse_ && acc <= 1);
   int gr = m.vk ? gemv_v_rows(w) : w.N <= 4096 ? 1 : w.N <= 8192 ? 2 : 4;
   // Below 6 tokens (MTP verification of prose: 2-3 rows) 4 rows per sub-group for the codebook types and for long rows
   // (K >= 8192, the FFN down projection), Q4_K / IQ4_XS short rows 2: 27B, bench/gemv_bench, 3 tokens: gate IQ3_XXS
@@ -477,7 +477,7 @@ void plan_gemv_mt(const GpuWeight& w, int acc, gemm::GemvMtParams& m) const {
   //  twice through the rebuild; ARC_GEMV_MT_GRF=128 keeps 128 for an owner's A B)
   {
     static const char* e = getenv("ARC_GEMV_MT_GRF");
-    const int from = m.vk ? (m.fused ? 0 : gemm_defaults().gemv_mt_v_grf256_from) : gemm_defaults().gemv_mt_grf256_from;
+    const int from = m.vk ? (m.fused ? 32 : gemm_defaults().gemv_mt_v_grf256_from) : gemm_defaults().gemv_mt_grf256_from;
     if (from > 0 && m.rows * m.tb >= from && !(e && std::string(e) == "128")) m.grf256 = true;
   }
   m.head = &w == &lm_head_;  // (its softcap in the epilogue, head_defs)

@@ -99,7 +99,7 @@ cl_kernel attn_ps_kernel(int hd) {
   cl_kernel k = kernel("ops", "-cl-intel-256-GRF-per-thread -DHD=" + std::to_string(hd) + " -DHPG=" + std::to_string(hpg) +
                                   " -DHS=" + std::to_string(attn_hs()) + " -DTPW=" + std::to_string(ap.ps_tpw) +
                                   " -DPNS=" + std::to_string(ap.ps_pns) + " -DPHG=" + std::to_string(ap.ps_phg) +
-                                  " -DPTT=" + std::to_string(ap.ps_ptt) + sb_opt(hd) + v4r_opt(), "attn_ps");
+                                  " -DPTT=" + std::to_string(ap.ps_ptt) + sb_opt(hd) + v4r_opt() + kv_paged_opt(), "attn_ps");
   uint32_t lim = 0;
   if (kernel_group_fits(k, (uint32_t)lsz, &lim)) return k;
   attn_wg_drop("the ps keys", "attn_ps", lsz, lim);
@@ -123,8 +123,8 @@ static gemm::Route attn_catalog_route(gemm::AttnRoute r) {
 // 8 rows the decode; a prompt chunk by the plan (attn_prompt_route)
 gemm::AttnRoute attn_route(bool sparse, int T, int p0) const {
   if (!opt.attn_int8) return gemm::AttnRoute::Fa;
-  if (sparse) return T > 8 ? gemm::AttnRoute::Q8 : gemm::AttnRoute::Dec;
-  if (T <= 8) return gemm::AttnRoute::Dec;
+  if (sparse) return T > 16 ? gemm::AttnRoute::Q8 : gemm::AttnRoute::Dec;
+  if (T <= 16) return gemm::AttnRoute::Dec;
   return gemm::attn_prompt_route(attn_plan(), T, p0, k_attn_fx_ != nullptr, attn_q8x_on_);
 }
 // ARC_GEMM_PLAN=1: the attention's line, once a distinct plan an engine, with its catalog entry (a route the kind's

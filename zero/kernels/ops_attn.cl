@@ -92,13 +92,21 @@ __kernel void rope_table_q(__global float* rt, int n_half, int pos0, float theta
 #else
 #define PREP_RPOS __global const int* rpos
 #endif
+#ifdef KV_PAGED
+#define KV_PTAB_ARG , __global const int* ptab
+#define KV_BLK_IX(blk_l) ptab[(blk_l)]
+#else
+#define KV_PTAB_ARG
+#define KV_BLK_IX(blk_l) ((blk_l) % nbc)
+#endif
+
 __attribute__((intel_reqd_sub_group_size(SG)))
 __kernel void attn_prep(__global const float* qkv, int ldq, int nh, int nkv, __global const float* qn,
                         __global const float* kn, int M_valid, int pos0, float eps, float theta_scale, int n_rot,
                         float kq_scale, __global float* qout, __global half* kc, __global half* vc, int ctx,
                         __global char* qi, __global float* qsc, __global uint* kq, __global float* ksc,
                         __global uchar* vq, __global float* vsc, int f32_attn, int rope_shift,
-                        PREP_RPOS, int use_rpos, int4 sect V4W_ARG) {
+                        PREP_RPOS, int use_rpos, int4 sect V4W_ARG KV_PTAB_ARG) {
   const int m = get_global_id(1), hs = get_global_id(0) / SG, lane = get_sub_group_local_id();
   if (m >= M_valid) return;
   const bool isq = hs < nh;
@@ -159,13 +167,18 @@ __kernel void attn_prep(__global const float* qkv, int ldq, int nh, int nkv, __g
     for (int i = 0; i < 16; ++i) v[i] *= kq_scale;
   const int kvh = hs - nh;
   __global const float* vs = row + nh * 512 + nkv * 256 + kvh * 256 + 16 * lane;
+#ifdef KV_PAGED
+  const int pblk = ptab[pos / 16], ppos = pblk * 16 + (pos % 16);
+#else
+  const int pblk = pos / 16, ppos = pos;
+#endif
   if (f32_attn) {  // f32 q and f16 K/V rows for attn_fa
     if (isq) {
 #pragma unroll
       for (int i = 0; i < 16; ++i) qout[((size_t)m * nh + hs) * 256 + 16 * lane + i] = v[i];
     } else {
-      __global half* kd = kc + ((size_t)kvh * ctx + pos) * 256 + 16 * lane;
-      __global half* vd = vc + ((size_t)kvh * ctx + pos) * 256 + 16 * lane;
+      __global half* kd = kc + ((size_t)kvh * ctx + ppos) * 256 + 16 * lane;
+      __global half* vd = vc + ((size_t)kvh * ctx + ppos) * 256 + 16 * lane;
 #pragma unroll
       for (int i = 0; i < 16; ++i) { vstore_half(v[i], i, kd); vstore_half(vs[i], i, vd); }
     }
@@ -187,7 +200,7 @@ __kernel void attn_prep(__global const float* qkv, int ldq, int nh, int nkv, __g
     return;
   }
   // K and V of this position go to 16-key blocks: K as [word 64][key 16] uints, V as [dim 256][key 16] bytes
-  const size_t blk = (size_t)kvh * (ctx / 16) + pos / 16;
+  const size_t blk = (size_t)kvh * (ctx / 16) + pblk;
   const int kk = pos % 16;
 #pragma unroll
   for (int c = 0; c < 4; ++c) kq[(blk * 64 + 4 * lane + c) * 16 + kk] = pk[c];
@@ -907,7 +920,7 @@ __kernel void attn_gate_h8r(__global const float* att, __global const float* qkv
 __attribute__((intel_reqd_sub_group_size(SG)))
 __kernel void attn_q8(__global const char* qi, __global const float* qsc, __global const uint* kq,
                       __global const float* ksc, __global const uint4* vq, __global const float* vsc, int cap,
-                      int nh, int pos0, int M_valid, __global float* out, int win, int nc_lo, int nc_hi QSA_ARGS) {
+                      int nh, int pos0, int M_valid, __global float* out, int win, int nc_lo, int nc_hi QSA_ARGS KV_PTAB_ARG) {
   // double-buffered tile: [K BLK_U uints | V BLK_U uints]; the next tile is fetched into registers while the current
   // one is processed. The per-key scales are read by every sub-group straight from the cache (L1): keeping them out
   // of SLM leaves an HD=512 tile pair at exactly 32 KB, so two work-groups fit an Xe-core's 64 KB.
@@ -963,9 +976,9 @@ __kernel void attn_q8(__global const char* qi, __global const float* qsc, __glob
   ksc += blk0 * SB * 16 + lane;
   vsc += blk0 * SB * 16 + lane;
   uint rk[Q8_NR];
-  // (bc = b % nbc, carried by the loop: two integer divisions a tile less, ~70 instructions on Xe-LPG; the same blocks)
-  int bc = b_first % nbc;
-  {
+  // (bc = b % nbc (or ptab[b] when paged), carried by the loop)
+  int bc = b_first <= b_last ? KV_BLK_IX(b_first) : 0;
+  if (b_first <= b_last) {
     const int nb = bc * BLK_U;
 #ifdef V4R
 #pragma unroll
@@ -976,7 +989,8 @@ __kernel void attn_q8(__global const char* qi, __global const float* qsc, __glob
     for (int j = 0; j < NL; ++j) rk[j] = j < NL / 2 ? kqg[nb + j * lsz] : vqg[nb + (j - NL / 2) * lsz];
 #endif
   }
-  for (int b = b_first; b <= b_last; ++b, bc = bc + 1 == nbc ? 0 : bc + 1) {
+  for (int b = b_first; b <= b_last; ++b) {
+    const int cur_bc = bc;
     const int t0 = b * 16;
     __local uint* tb = tile[b % TILE_BUFS];
     if (TILE_BUFS == 1 && b > b_first) barrier(CLK_LOCAL_MEM_FENCE);  // everyone is done with the previous tile
@@ -1004,7 +1018,12 @@ __kernel void attn_q8(__global const char* qi, __global const float* qsc, __glob
 #endif
     barrier(CLK_LOCAL_MEM_FENCE);
     if (b < b_last) {
-      const int bs = bc + 1 == nbc ? 0 : bc + 1;
+#ifdef KV_PAGED
+      const int bs = ptab[b + 1];
+#else
+      const int bs = cur_bc + 1 == nbc ? 0 : cur_bc + 1;
+#endif
+      bc = bs;
       const int nb = bs * BLK_U;
 #ifdef V4R
 #pragma unroll
@@ -1018,7 +1037,7 @@ __kernel void attn_q8(__global const char* qi, __global const float* qsc, __glob
     if (!active || t0 > hi || t0 + 15 < lo) continue;
     __local const uint* Kt = tb;
     __local const uint4* Vt = (__local const uint4*)(tb + BLK_U);
-    const int sob = bc * SB * 16;  // this tile's scales (ksc / vsc start at the kv head's first block and this lane)
+    const int sob = cur_bc * SB * 16;  // this tile's scales (ksc / vsc start at the kv head's first block and this lane)
     const int key = t0 + lane;
 #ifdef QSA
     const bool valid = key <= hi && key >= lo && QSA_KEEP(m, pos, key);
@@ -1099,7 +1118,7 @@ __kernel void attn_q8(__global const char* qi, __global const float* qsc, __glob
 __attribute__((intel_reqd_sub_group_size(SG)))
 __kernel void attn_ps(__global const char* qi, __global const float* qsc, __global const uint* kq,
                       __global const float* ksc, __global const uint4* vq, __global const float* vsc, int cap,
-                      int nh, int pos0, int M_valid, __global float* out, int win) {
+                      int nh, int pos0, int M_valid, __global float* out, int win KV_PTAB_ARG) {
   __local uint tile[2 * BLK_U];
   __local uint sp[PNRG][PNS][PRH][16];  // partial scores (int sums with SB = 1, else float bits)
   const int lid = get_local_id(0), sg = lid / 16, lane = lid % 16;
@@ -1147,24 +1166,26 @@ __kernel void attn_ps(__global const char* qi, __global const float* qsc, __glob
   const int first = pos0 + mb, last = pos0 + min(M_valid - 1, mb + TPW - 1);
   const int b_first = win > 0 ? max(0, first - win + 1) / 16 : 0, b_last = last / 16;
   __global const uint* vqu = (__global const uint*)vq;
+  int ps_bc = b_first <= b_last ? KV_BLK_IX(b_first) : 0;
 #ifdef V4R  // (V's blocks packed, half as long: tile fetches as attn_q8's)
   uint rk[PNL / 2 + V4R_NLV(PLSZ)];
-  {
-    const size_t bb = blk0 + b_first % nbc, nb = bb * BLK_U;
+  if (b_first <= b_last) {
+    const size_t bb = blk0 + ps_bc, nb = bb * BLK_U;
 #pragma unroll
     for (int j = 0; j < PNL / 2; ++j) rk[j] = kq[nb + lid + j * PLSZ];
     V4R_FETCH(rk, PNL / 2, vqu + bb * V4R_VW + lid, PLSZ)
   }
 #else
   uint rk[PNL];
-  {
-    const size_t nb = (blk0 + b_first % nbc) * BLK_U;
+  if (b_first <= b_last) {
+    const size_t nb = (blk0 + ps_bc) * BLK_U;
 #pragma unroll
     for (int j = 0; j < PNL; ++j) rk[j] = j < PNL / 2 ? kq[nb + lid + j * PLSZ] : vqu[nb + lid + (j - PNL / 2) * PLSZ];
   }
 #endif
   __local const uint4* Vt = (__local const uint4*)(tile + BLK_U);
   for (int b = b_first; b <= b_last; ++b) {
+    const int cur_bc = ps_bc;
     const int t0 = b * 16;
     if (b > b_first) barrier(CLK_LOCAL_MEM_FENCE);  // everyone is done with the previous tile and partial scores
 #ifdef V4R
@@ -1177,20 +1198,21 @@ __kernel void attn_ps(__global const char* qi, __global const float* qsc, __glob
 #endif
     barrier(CLK_LOCAL_MEM_FENCE);
     if (b < b_last) {
+      ps_bc = KV_BLK_IX(b + 1);
 #ifdef V4R
-      const size_t bb = blk0 + (b + 1) % nbc, nb = bb * BLK_U;
+      const size_t bb = blk0 + ps_bc, nb = bb * BLK_U;
 #pragma unroll
       for (int j = 0; j < PNL / 2; ++j) rk[j] = kq[nb + lid + j * PLSZ];
       V4R_FETCH(rk, PNL / 2, vqu + bb * V4R_VW + lid, PLSZ)
 #else
-      const size_t nb = (blk0 + (b + 1) % nbc) * BLK_U;
+      const size_t nb = (blk0 + ps_bc) * BLK_U;
 #pragma unroll
       for (int j = 0; j < PNL; ++j) rk[j] = j < PNL / 2 ? kq[nb + lid + j * PLSZ] : vqu[nb + lid + (j - PNL / 2) * PLSZ];
 #endif
     }
     // the same for every dim group of a row group: they write and read the partial scores together
     const bool work = any_hi >= t0 && any_lo <= t0 + 15;
-    const size_t sob = (blk0 + (size_t)(b % nbc)) * SB * 16 + lane;  // this tile's scales
+    const size_t sob = (blk0 + (size_t)cur_bc) * SB * 16 + lane;  // this tile's scales
     const int key = t0 + lane;
     if (work) {
 #if SB == 1
@@ -1314,7 +1336,7 @@ __attribute__((intel_reqd_sub_group_size(SG)))
 __kernel void attn_split(__global const char* qi, __global const float* qsc, __global const uint* kq,
                          __global const float* ksc, __global const uint4* vq, __global const float* vsc, int cap,
                          int nh, int pos0, int M_valid, __global float* part, int win, int kstart, int slen, int nsplit,
-                         int qrow0 V4W_ARG) {
+                         int qrow0 V4W_ARG KV_PTAB_ARG) {
   __local uint tile[TILE_BUFS][2 * BLK_U];
   const int lid = get_local_id(0), sg = lid / 16, lane = lid % 16, lsz = 16 * NSP * TPW;
   const int m = sg / NSP, hh = sg % NSP, g = get_group_id(1), split = get_group_id(0);
@@ -1347,10 +1369,11 @@ __kernel void attn_split(__global const char* qi, __global const float* qsc, __g
   const int lo_all = max(s0, win > 0 ? pos0 - win + 1 : 0), hi_all = min(s1, pos0 + M_valid - 1);
   const int b_first = max(lo_all, 0) / 16, b_last = hi_all / 16;
   __global const uint* vqu = (__global const uint*)vq;
+  int sp_bc = b_first <= b_last ? KV_BLK_IX(b_first) : 0;
 #ifdef V4R  // (V's blocks packed, half as long: tile fetches as attn_q8's)
   uint rk[NL / 2 + V4R_NLV(16 * NSP * TPW)];
   if (b_first <= b_last) {
-    const size_t bb = blk0 + b_first % nbc, nb = bb * BLK_U;
+    const size_t bb = blk0 + sp_bc, nb = bb * BLK_U;
 #pragma unroll
     for (int j = 0; j < NL / 2; ++j) rk[j] = kq[nb + lid + j * lsz];
     V4R_FETCH(rk, NL / 2, vqu + bb * V4R_VW + lid, 16 * NSP * TPW)
@@ -1358,12 +1381,13 @@ __kernel void attn_split(__global const char* qi, __global const float* qsc, __g
 #else
   uint rk[NL];
   if (b_first <= b_last) {
-    const size_t nb = (blk0 + b_first % nbc) * BLK_U;
+    const size_t nb = (blk0 + sp_bc) * BLK_U;
 #pragma unroll
     for (int j = 0; j < NL; ++j) rk[j] = j < NL / 2 ? kq[nb + lid + j * lsz] : vqu[nb + lid + (j - NL / 2) * lsz];
   }
 #endif
   for (int b = b_first; b <= b_last; ++b) {
+    const int cur_bc = sp_bc;
     const int t0 = b * 16;
     __local uint* tb = tile[b % TILE_BUFS];
     if (TILE_BUFS == 1 && b > b_first) barrier(CLK_LOCAL_MEM_FENCE);  // everyone is done with the previous tile
@@ -1388,7 +1412,8 @@ __kernel void attn_split(__global const char* qi, __global const float* qsc, __g
 #endif
     barrier(CLK_LOCAL_MEM_FENCE);
     if (b < b_last) {
-      const int bs = (b + 1) % nbc;
+      const int bs = KV_BLK_IX(b + 1);
+      sp_bc = bs;
       const size_t nb = (blk0 + bs) * BLK_U;
 #ifdef V4R
 #pragma unroll
@@ -1402,7 +1427,7 @@ __kernel void attn_split(__global const char* qi, __global const float* qsc, __g
     if (!active || t0 > hi || t0 + 15 < lo) continue;
     __local const uint* Kt = tb;
     __local const uint4* Vt = (__local const uint4*)(tb + BLK_U);
-    const size_t sob = ((size_t)g * nbc + (size_t)(b % nbc)) * SB * 16 + lane;  // this tile's scales
+    const size_t sob = ((size_t)g * nbc + (size_t)cur_bc) * SB * 16 + lane;  // this tile's scales
     const int key = t0 + lane;
     const bool valid = key <= hi && key >= lo;
     QK_TILE(Kt[(c * 16 + w) * 16 + lane], sob)
@@ -1475,7 +1500,7 @@ __kernel void attn_decode(__global const char* qi, __global const float* qsc, __
 #ifdef QLIST
                           , __global const int* tl, int tls, int nsplit
 #endif
-                          V4W_ARG) {
+                          V4W_ARG KV_PTAB_ARG) {
   const int lane = get_sub_group_local_id(), split = get_global_id(0) / SG;
   const int g = get_global_id(1) / NSP, h0 = g * HPG + (get_global_id(1) % NSP) * HS;
   const int lo = win > 0 ? max(0, pos - win + 1) : 0;
@@ -1515,7 +1540,7 @@ __kernel void attn_decode(__global const char* qi, __global const float* qsc, __
 #else
   for (int t0 = k0; t0 < k1; t0 += 16) {
 #endif
-    const int bs = (t0 / 16) % nbc;
+    const int bs = KV_BLK_IX(t0 / 16);
     const size_t b = blk0 + bs, sob = b * SB * 16 + lane;
     const int key = t0 + lane;
 #ifdef QSA
@@ -1596,7 +1621,7 @@ __attribute__((intel_reqd_sub_group_size(SG)))
 __kernel void attn_dsplit(__global const char* qi, __global const float* qsc, __global const uint* kq,
                           __global const float* ksc, __global const uint4* vq, __global const float* vsc, int cap,
                           int nh, int pos0, int M_valid, __global float* part, int win, int kstart, int slen,
-                          int nsplit, int qrow0 V4W_ARG) {
+                          int nsplit, int qrow0 V4W_ARG KV_PTAB_ARG) {
   __local float sp[2][NHG][NSUB][RH][SG];
   const int lane = get_sub_group_local_id(), sg = get_sub_group_id(), hgi = sg / NSUB, dj = sg % NSUB;
   const int g = get_group_id(1), split = get_group_id(0), h0 = g * HPG + hgi * HG;
@@ -1627,7 +1652,7 @@ __kernel void attn_dsplit(__global const char* qi, __global const float* qsc, __
   const size_t blk0 = (size_t)g * nbc;
   int it = 0;
   for (int t0 = lo_all & ~15; t0 <= hi_all; t0 += 16, ++it) {
-    const size_t b = blk0 + (t0 / 16) % nbc, sob = b * SB * 16 + lane;
+    const size_t b = blk0 + (size_t)KV_BLK_IX(t0 / 16), sob = b * SB * 16 + lane;
     const int key = t0 + lane;
     // partial scores of this sub-group's dims
     float ps_[RH];

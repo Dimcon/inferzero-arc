@@ -1030,7 +1030,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       // (--slots N: 128K of context in all, each slot 128K / N; the floor of 3/4 only as far as it leaves every slot
       //  32K: with a plain floor Gemma 4 26B-A4B kept 8,192 tokens per slot, its sliding-window rings ~1.4 GB each.
       //  One slot: as before)
-      const int ns = std::max(opt.slots, 1), per = (131072 / ns + 4095) / 4096 * 4096;
+      const int ns = std::max(opt.slots, 1), per = kv_paged_on() ? 131072 : (131072 / ns + 4095) / 4096 * 4096;
       auto ctx_all = [&](int c) { return (double)ctx_bytes(c) + (double)(ns - 1) * (double)slot_bytes(c); };
       // (Gemma 4 26B-A4B: a floor of 0.6, 128K instead of 49K: generation at 36K of depth 11.4 tok/s with 89 % of the
       //  experts cached (49K), 10.5 with 70 % (131K), 8.8 with 39 % (262K); the user ran 131K by hand. 2026-10-23)
@@ -1088,6 +1088,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
   void reset() {
     TP_MIRROR(reset(), TpMirror::kNone, 0);
     pos = 0;
+    kv_pool_trim(slot_, 0);
     ple_known_ = false;  // (the PLE state zeroed below: read back at the next forward)
     ds_hist_.clear();
     if (hp.inkling) ink_reset();  // (the slots' conv states)
@@ -1176,6 +1177,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     const int more = std::exchange(prompt_more, 0);  // (after the mirror: a layer split's earlier stages copy it there)
     if (!pp_last()) pp_out_->assign((size_t)n * hp.hce(), 0.0f);  // (a stage before the last: its rows, not logits)
     if (pos + n > ctx) throw std::runtime_error("context overflow");
+    kv_pool_ensure(slot_, pos + n);
     if (has_mtp) flush_mtp_pending();
     if (has_ple()) ple_refresh();  // (read back only when the host's pair may be stale, ple_known_)
     struct DflCommit { Engine& e; int p0; ~DflCommit() { if (e.dfl_) e.dfl_commit_prompt(p0); } } dfl_commit{*this, pos};
@@ -1441,6 +1443,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     }
     struct NoRpos { int& u; ~NoRpos() { u = 0; } } no_rpos{use_rpos_};
     if (pos + n > ctx) throw std::runtime_error("context overflow");
+    kv_pool_ensure(slot_, pos + n);
     const int Mp = n >= 128 ? std::min((n + 127) / 128 * 128, max_chunk) : (n + 15) / 16 * 16;
     cur_T_ = n;
     if (!pp_first()) {  // (a layer split's later stage: the stage before's rows, the PLE layer's ids when it is here)
@@ -1710,6 +1713,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     if (written_hi_ - 1 - swa_cap_ >= P - hp.n_swa) return false;  // those slots were overwritten since
     if (swa_lo_ > 0 && P - hp.n_swa < swa_lo_) return false;  // a loaded conversation keeps K/V from there
     pos = P;
+    kv_pool_trim(slot_, P);
     return true;
   }
 
@@ -1852,6 +1856,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
       pend_toks_.clear();
     }
     pos = s.pos;
+    kv_pool_trim(slot_, s.pos);
     // (Flash Next: the token ids before pos from the restored PLE state, as restore_host does; verify() embeds without
     //  forward()'s ple_sync. The read follows the copy above on the same in-order queue)
     if (has_ple()) ple_sync();
@@ -2239,7 +2244,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
   }
 
   // Activation layout for a GEMM input: per-32 scales for sensitive inputs, the single-token GEMV, or on request.
-  int act32_for(bool sensitive) const { return (cur_T_ <= 8 || sensitive || opt.act32_all) ? 1 : 0; }
+  int act32_for(bool sensitive) const { return (cur_T_ <= 16 || sensitive || opt.act32_all) ? 1 : 0; }
 
   void rmsnorm_quant(cl_mem x, int row_off, cl_mem w, int K, int Mp, int T, int act32,
                      const std::source_location plan_loc = std::source_location::current()) {
@@ -2558,7 +2563,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     auto opts = [&](int tpw, int hs_ = 0) {
       return dec_grf + (dec_kw8 ? "-DDEC_KW8 " : "") + "-DHD=" + std::to_string(hd) + " -DHPG=" + std::to_string(hpg) +
              " -DHS=" + std::to_string(hs_ ? hs_ : hs) + " -DTPW=" + std::to_string(tpw) + sb_opt(hd) +
-             (drafter ? std::string() : v4r_opt());  // (ARC_KV_V4R: the model's own cache only)
+             (drafter ? std::string() : v4r_opt() + kv_paged_opt());  // (ARC_KV_V4R / KV_PAGED: main model only)
     };
     // split length: the longest (fewest partials to combine, up to smax) that still gives `target` sub-groups
     auto pick_split = [&](int lo, int plast, int sg_per_split, int smax, int target, int& S, int& kstart, int& ns) {
@@ -2598,6 +2603,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
         size_t gws[2] = {(size_t)ns * lsz, (size_t)nkv}, lws[2] = {(size_t)lsz, 1};
         launch_bytes(attn_bytes(nkv, hd, plast - lo + 1, n, nn, ns), attn_ops(nn, hd, pos0 + r0, n, win));
         v4w_arg(k, L);
+        ptab_arg(k);
         run(name, k, 2, gws, lws);
         for (int m = 0; m < n; ++m) {
           int orow = r0 + m, prow = m;
@@ -2629,7 +2635,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
         set_args(k, 0, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, cp, nn, p0, nv, apart_, w, kstart, S, ns, q0);
         size_t gws[2] = {(size_t)ns * lsz, (size_t)nkv}, lws[2] = {(size_t)lsz, 1};
         launch_bytes(attn_bytes(nkv, hd, plast - lo + 1, n, nn, ns), attn_ops(nn, hd, pos0 + r0, n, win));
-        if (!drafter) v4w_arg(k, L);
+        if (!drafter) { v4w_arg(k, L); ptab_arg(k); }
         run(name, k, 2, gws, lws);
         for (int m = 0; m < n; ++m) {
           int orow = r0 + m, prow = m;
@@ -2652,7 +2658,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
           set_args(kd, 0, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, cp, nn, pp, apart_, row, w, kstart, S);
           size_t gws[2] = {(size_t)ns * 16, (size_t)(nkv * nsp)}, lws[2] = {16, (size_t)nsp};
           launch_bytes(attn_bytes(nkv, hd, p - lo + 1, 1, nn, ns), attn_ops(nn, hd, p, 1, win));
-          if (!drafter) v4w_arg(kd, L);
+          if (!drafter) { v4w_arg(kd, L); ptab_arg(kd); }
           run(name, kd, 2, gws, lws);
           set_args(k_attn_comb_, 0, apart_, ns, nn, o_, row, hdd, prow);
           size_t g1 = (size_t)nn * hd, l1 = 64;

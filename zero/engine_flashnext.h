@@ -65,7 +65,7 @@
   //  between (the debug rows off); or prompt chunks with ARC_HC_PREFILL_FUSE=1)
   bool hc_cfuse_ok(int T) const {
     if (T == 1) return hc_cfuse_on() && hc_shape_ok() && hp.hce() <= 10240 && hc_lr_pad() <= 1024;
-    return T > 8 && hc_prefill_fuse_on() && hp.n_embd % 256 == 0 && hp.hc_n <= 16;
+    return T > 16 && hc_prefill_fuse_on() && hp.n_embd % 256 == 0 && hp.hc_n <= 16;
   }
   // ARC_HC_LFUSE (2026-12-09, default on, =0 off): a layer's FFN combine left to the next layer's attention mixer
   // (run_layer): hc_pend_ld_ its row stride (-1: none), hc_pend_il_ its layer. hc_lfuse_seq_ is false in the chunked
@@ -106,12 +106,13 @@
     // single tokens and up to 8 rows (a verification pass: each row computed exactly as a single token, -DHC_RT): two
     // fused kernels with f32 activations (norm + down + inject, then silu + up + gated mean) and the block input's
     // quantization; prompt chunks below: int8 GEMMs
-    if (T <= 8 && W <= 10240 && KP <= 1024) {
-      if (!hc_rinv_) hc_rinv_ = buf(64 * 4);
+    if (T <= 12 && W <= 10240 && KP <= 1024) {
+      const int rinv_n = std::max(64, HC * T);
+      if (!hc_rinv_ || (int)(hc_rinv_->size / 4) < rinv_n) hc_rinv_ = buf((size_t)rinv_n * 4);
       int rr = r0, e = E, hc = HC, n = down.N, lr = LR, kp = KP;
       const std::string rt = T > 1 ? "-DHC_RT=" + std::to_string(T) : std::string();
       const std::string shp = hc_shape_defs(n), cmbd = cmb ? " -DHC_CMB" : "";
-      if (cmb && !hc_cw_) hc_cw_ = buf(64 * 4);
+      if (cmb && (!hc_cw_ || (int)(hc_cw_->size / 4) < std::max(64, HC * T))) hc_cw_ = buf((size_t)std::max(64, HC * T) * 4);
       const bool tail = hc_tail_ok(T, n);
       const int ks = hc_decode_ks(T);
       const std::string ksd = ks != 8 ? " -DHC_KS=" + std::to_string(ks) : std::string();
@@ -318,8 +319,9 @@
     //  -23 % (#123); a B390 with slow RAM 14.7 -> 20.3 tok/s (#126). =0 turns each off)
     static const bool rinv_env = !getenv("ARC_HC_RINV") || atoi(getenv("ARC_HC_RINV")) != 0;
     hc_rinv_tag_ = -1;
-    if (rinv_env && tag >= 0 && T <= 8 && hc * T <= 64 && hp.hce() <= 10240 && hc_lr_pad() <= 1024) {
-      if (!hc_rinv_) hc_rinv_ = buf(64 * 4);
+    if (rinv_env && tag >= 0 && T <= 16 && hc * T <= 64 && hp.hce() <= 10240 && hc_lr_pad() <= 1024) {
+      const int rinv_n = std::max(64, hc * T);
+      if (!hc_rinv_ || (int)(hc_rinv_->size / 4) < rinv_n) hc_rinv_ = buf((size_t)rinv_n * 4);
       cl_kernel k = kernel("ops", "", "hc_combine_rms");
       float eps = hp.eps;
       set_args(k, 0, x_, hco_, hc_lo_, l, off, e, hc, eps, hc_rinv_);
